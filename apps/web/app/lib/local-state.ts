@@ -1,6 +1,6 @@
 // Reader state kept only in this browser; nothing about a reader leaves it. Storage failures degrade
 // silently. Keep the keys and formats once readers have data under them.
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { isEnabledReportScope, type ReportScope } from "@aihot/contracts/site";
 
 export const KEYS = {
@@ -195,6 +195,13 @@ export function markRead(id: string) {
 
 // --- theme ---
 export type ThemePreference = "light" | "dark" | null;
+export type ResolvedTheme = "light" | "dark";
+
+/** Ground colours matching `--bg` in app.css for browser chrome `<meta name="theme-color">`. */
+export const THEME_COLORS: Record<ResolvedTheme, string> = {
+  light: "#f6f4ef",
+  dark: "#121314",
+};
 
 export function getThemePreference(): ThemePreference {
   const v = readRaw(KEYS.theme);
@@ -204,12 +211,7 @@ export function getThemePreference(): ThemePreference {
   return null;
 }
 
-export function setThemePreference(pref: ThemePreference) {
-  writeRaw(KEYS.theme, pref);
-  invalidate(KEYS.theme);
-}
-
-export function resolvedTheme(pref: ThemePreference = getThemePreference()): "light" | "dark" {
+export function resolvedTheme(pref: ThemePreference = getThemePreference()): ResolvedTheme {
   if (pref) return pref;
   try {
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -218,8 +220,62 @@ export function resolvedTheme(pref: ThemePreference = getThemePreference()): "li
   }
 }
 
+/** Single DOM owner for the active theme: keeps `data-theme` and `<meta name="theme-color">` aligned. */
+export function applyTheme(pref: ThemePreference = getThemePreference()): ResolvedTheme {
+  const theme = resolvedTheme(pref);
+  if (typeof document === "undefined") return theme;
+  const root = document.documentElement;
+  if (root?.getAttribute?.("data-theme") !== theme) root?.setAttribute?.("data-theme", theme);
+  const color = THEME_COLORS[theme];
+  const metas = document.querySelectorAll?.('meta[name="theme-color"]');
+  if (metas) {
+    for (const meta of metas) {
+      if (meta.getAttribute("content") !== color) meta.setAttribute("content", color);
+    }
+  }
+  return theme;
+}
+
+export function setThemePreference(pref: ThemePreference) {
+  writeRaw(KEYS.theme, pref);
+  invalidate(KEYS.theme);
+  applyTheme(pref);
+}
+
+/** Keep the document theme synced with OS preference changes (when in system mode) and other tabs. */
+export function startThemeSync(): () => void {
+  applyTheme();
+  if (typeof window === "undefined") return () => {};
+  const onThemeStorage = (event: StorageEvent) => {
+    if (event.storageArea && event.storageArea !== storage("local")) return;
+    if (event.key !== null && event.key !== KEYS.theme) return;
+    cache.delete(KEYS.theme);
+    applyTheme();
+  };
+  const onSchemeChange = () => {
+    if (getThemePreference() === null) applyTheme(null);
+  };
+  window.addEventListener?.("storage", onThemeStorage);
+  let media: MediaQueryList | null = null;
+  try {
+    media = window.matchMedia?.("(prefers-color-scheme: dark)") ?? null;
+    media?.addEventListener?.("change", onSchemeChange);
+  } catch {
+    media = null;
+  }
+  return () => {
+    window.removeEventListener?.("storage", onThemeStorage);
+    media?.removeEventListener?.("change", onSchemeChange);
+  };
+}
+
+export function useThemeSync() {
+  useEffect(() => startThemeSync(), []);
+}
+
 /** Inline script run before paint so the first frame already has the reader's theme. */
-export const THEME_BOOT_SCRIPT = `(function(){try{var t=localStorage.getItem('${KEYS.theme}');if(t==='"light"'||t==='"dark"')t=JSON.parse(t);if(t!=='light'&&t!=='dark'){t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'}document.documentElement.setAttribute('data-theme',t)}catch(e){document.documentElement.setAttribute('data-theme','light')}})();`;
+// decision: update <meta name="theme-color"> in applyTheme after hydration; not in THEME_BOOT_SCRIPT because mutating JSX-owned <meta> attributes before React 19 hydration makes React append a duplicate meta tag.
+export const THEME_BOOT_SCRIPT = `(function(){var t=null;try{t=localStorage.getItem('${KEYS.theme}');if(t==='"light"'||t==='"dark"')t=JSON.parse(t);}catch(e){}if(t!=='light'&&t!=='dark'){try{t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}catch(e){t='light';}}document.documentElement.setAttribute('data-theme',t);})();`;
 
 // --- navigation domain ---
 export function getDomainPreference(): ReportScope | null {
@@ -323,6 +379,7 @@ export function mergeLocalData(incoming: { starred: unknown[]; read: unknown[]; 
   }
   cache.clear();
   emit();
+  if (themeApplied) applyTheme(incoming.theme as ThemePreference);
   return { starredAdded: accepted.length, starredSkipped, readAdded: readFailed ? 0 : Math.min(readAdditions.length, readRoom), readSkipped, themeApplied, readFailed };
 }
 

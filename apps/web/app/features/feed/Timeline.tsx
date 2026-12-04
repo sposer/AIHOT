@@ -315,7 +315,7 @@ export function FeedEnd({ loading, error, hasMore, manual, empty, onMore }: { lo
           <RingMark className="size-4 text-accent" spinning /> 正在加载
         </span>
       ) : error ? (
-        <button type="button" onClick={onMore} className="h-9 rounded-full border border-hot/30 px-4 text-[13px] text-hot hover:bg-hot-soft">
+        <button type="button" onClick={onMore} className="h-9 rounded-full border border-hot/30 px-4 text-[13px] text-hot-ink hover:bg-hot-soft">
           加载失败，点此重试
         </button>
       ) : hasMore ? (

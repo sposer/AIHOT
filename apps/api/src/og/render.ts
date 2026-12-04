@@ -8,7 +8,7 @@ import sharp from "sharp";
 import { SITE } from "@aihot/industry/site";
 import { config, REPO_ROOT } from "@aihot/backend/config";
 
-export const OG_TEMPLATE_VERSION = "og-2026-10-26.1";
+export const OG_TEMPLATE_VERSION = "og-2026-12-04.1";
 const WIDTH = 1200;
 const HEIGHT = 630;
 const CACHE_DIR = path.join(config.dataDir, "ogcache");
@@ -50,7 +50,7 @@ export function nameMark(size: number, color: string, dot: string): Node {
 export type Node = { type: string; props: Record<string, unknown> & { style?: Record<string, unknown>; children?: unknown } };
 export const h = (type: string, style: Record<string, unknown>, children?: unknown, extra: Record<string, unknown> = {}): Node => ({ type, props: { style, children, ...extra } });
 
-const ACCENTS = { ink: "#ffffff", hot: "#ff7a5f", amber: "#e2b454" } as const;
+const ACCENTS = { ink: "#5bc0ce", hot: "#ea7b64", amber: "#ddae5b" } as const;
 
 function clamp(text: string, max: number) {
   const chars = [...text.replace(/\s+/g, " ").trim()];
@@ -70,14 +70,14 @@ async function tree(card: OgCard): Promise<Node> {
       flexDirection: "column",
       padding: "64px 72px",
       fontFamily: "Noto Sans SC",
-      color: "#ededed",
-      backgroundColor: "#0b0b0b",
-      backgroundImage: "radial-gradient(circle at 88% 8%, rgba(255,255,255,0.12), rgba(11,11,11,0) 46%), radial-gradient(circle at 0% 100%, rgba(255,255,255,0.06), rgba(11,11,11,0) 50%)",
+      color: "#f1efea",
+      backgroundColor: "#121314",
+      backgroundImage: "radial-gradient(circle at 88% 8%, rgba(91,192,206,0.16), rgba(18,19,20,0) 48%), radial-gradient(circle at 0% 100%, rgba(241,239,234,0.06), rgba(18,19,20,0) 52%)",
     },
     [
       h("div", { display: "flex", alignItems: "center", justifyContent: "space-between" }, [
-        nameMark(34, "#ededed", "#ffffff"),
-        h("div", { display: "flex", fontSize: 24, color: "#8c8c8c" }, SITE_HOST),
+        nameMark(34, "#f1efea", "#5bc0ce"),
+        h("div", { display: "flex", fontSize: 24, color: "#99938a" }, SITE_HOST),
       ]),
       h("div", { display: "flex", marginTop: 56, alignItems: "center" }, [
         h("div", { width: 10, height: 10, borderRadius: 999, backgroundColor: accent, marginRight: 14 }),
@@ -85,18 +85,18 @@ async function tree(card: OgCard): Promise<Node> {
       ]),
       h("div", { display: "flex", flex: 1, marginTop: 22, gap: 40 }, [
         h("div", { display: "flex", flexDirection: "column", flex: 1 }, [
-          h("div", { display: "flex", fontSize: titleSize, fontWeight: 700, lineHeight: 1.25, color: "#ffffff" }, title),
+          h("div", { display: "flex", fontSize: titleSize, fontWeight: 700, lineHeight: 1.25, color: "#f1efea" }, title),
           // Long titles take three lines; the summary then gets one line so nothing reaches the footer.
-          card.subtitle ? h("div", { display: "flex", marginTop: 22, fontSize: 28, lineHeight: 1.5, color: "#b8b8b8" }, clamp(card.subtitle, [...title].length > 40 ? 26 : [...title].length > 24 ? 50 : 78)) : null,
+          card.subtitle ? h("div", { display: "flex", marginTop: 22, fontSize: 28, lineHeight: 1.5, color: "#c8c3ba" }, clamp(card.subtitle, [...title].length > 40 ? 26 : [...title].length > 24 ? 50 : 78)) : null,
         ].filter(Boolean)),
         card.badge
           ? h("div", { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", width: 170, height: 170, borderRadius: 999, border: `6px solid ${accent}` }, [
-              h("div", { display: "flex", fontSize: 58, fontWeight: 700, color: "#ffffff" }, card.badge.value),
-              h("div", { display: "flex", fontSize: 22, color: "#8c8c8c" }, card.badge.label),
+              h("div", { display: "flex", fontSize: 58, fontWeight: 700, color: "#f1efea" }, card.badge.value),
+              h("div", { display: "flex", fontSize: 22, color: "#99938a" }, card.badge.label),
             ])
           : null,
       ].filter(Boolean)),
-      card.meta ? h("div", { display: "flex", fontSize: 24, color: "#8c8c8c", borderTop: "1px solid rgba(237,237,237,0.12)", paddingTop: 22 }, clamp(card.meta, 70)) : null,
+      card.meta ? h("div", { display: "flex", fontSize: 24, color: "#99938a", borderTop: "1px solid rgba(241,239,234,0.12)", paddingTop: 22 }, clamp(card.meta, 70)) : null,
     ].filter(Boolean),
   );
 }

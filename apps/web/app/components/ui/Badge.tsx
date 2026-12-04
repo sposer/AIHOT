@@ -4,10 +4,10 @@ type Tone = "selected" | "accent" | "amber" | "hot" | "ok" | "neutral";
 
 const TONES: Record<Tone, string> = {
   selected: "bg-amber-soft text-amber-ink",
-  accent: "bg-accent-soft text-accent",
+  accent: "bg-accent-soft text-accent-ink",
   amber: "bg-amber-soft text-amber-ink",
-  hot: "bg-hot-soft text-hot",
-  ok: "bg-ok-soft text-ok",
+  hot: "bg-hot-soft text-hot-ink",
+  ok: "bg-ok-soft text-ok-ink",
   neutral: "bg-bg-sunk text-ink-3 border border-line-soft",
 };
 

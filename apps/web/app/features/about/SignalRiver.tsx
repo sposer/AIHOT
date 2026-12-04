@@ -26,8 +26,8 @@ const INTRO_MS = 1800;
 /** Slow in, slow out: the river starts gently, crosses, and settles. */
 const easeInOut = (u: number) => (1 - Math.cos(Math.PI * Math.min(1, Math.max(0, u)))) / 2;
 
-type RGB = [number, number, number];
-const rgba = (c: RGB, a: number) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+type RGBA = [number, number, number, number];
+const rgba = (c: RGBA, a: number) => `rgba(${c[0]},${c[1]},${c[2]},${+(Math.min(1, c[3] * a)).toFixed(4)})`;
 const smooth = (u: number) => (u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u));
 
 function prng(seed: number) {
@@ -143,31 +143,31 @@ function trace(ctx: CanvasRenderingContext2D, s: Strand, from: number, to: numbe
 }
 
 interface Colors {
-  ink: RGB;
-  accent: RGB;
-  line: RGB;
-  surface: RGB;
-  bg: RGB;
+  ink: RGBA;
+  accent: RGBA;
+  line: RGBA;
+  surface: RGBA;
+  bg: RGBA;
   dark: boolean;
 }
 
 function readColors(probe: CanvasRenderingContext2D): Colors {
   const root = getComputedStyle(document.documentElement);
-  const parse = (css: string, fallback: RGB): RGB => {
+  const parse = (css: string, fallback: RGBA): RGBA => {
     if (!css) return fallback;
     probe.clearRect(0, 0, 1, 1);
-    probe.fillStyle = `rgb(${fallback.join(",")})`;
+    probe.fillStyle = `rgba(${fallback[0]},${fallback[1]},${fallback[2]},${fallback[3]})`;
     probe.fillStyle = css;
     probe.fillRect(0, 0, 1, 1);
     const d = probe.getImageData(0, 0, 1, 1).data;
-    return [d[0]!, d[1]!, d[2]!];
+    return [d[0]!, d[1]!, d[2]!, d[3]! / 255];
   };
-  const bg = parse(getComputedStyle(document.body).backgroundColor, [247, 247, 247]);
+  const bg = parse(getComputedStyle(document.body).backgroundColor, [246, 244, 239, 1]);
   return {
-    ink: parse(root.getPropertyValue("--ink").trim(), [22, 22, 22]),
-    accent: parse(root.getPropertyValue("--accent").trim(), [17, 17, 17]),
-    line: parse(root.getPropertyValue("--line-strong").trim(), [212, 212, 212]),
-    surface: parse(root.getPropertyValue("--surface").trim(), [255, 255, 255]),
+    ink: parse(root.getPropertyValue("--ink").trim(), [24, 23, 21, 1]),
+    accent: parse(root.getPropertyValue("--accent").trim(), [14, 95, 110, 1]),
+    line: parse(root.getPropertyValue("--line-strong").trim(), [203, 197, 185, 1]),
+    surface: parse(root.getPropertyValue("--surface").trim(), [255, 254, 252, 1]),
     bg,
     dark: bg[0] * 0.3 + bg[1] * 0.59 + bg[2] * 0.11 < 110,
   };
@@ -569,7 +569,7 @@ export function SignalRiver({
   return (
     <div ref={wrapRef} className={`relative ${className}`}>
       <canvas ref={canvasRef} aria-hidden="true" className="absolute inset-0 size-full" />
-      <div ref={labelRef} hidden className="pointer-events-none absolute left-0 top-0 z-10 max-w-[240px] rounded-control bg-surface px-2.5 py-1.5 shadow-[0_6px_20px_rgba(0,0,0,0.08)] ring-1 ring-line">
+      <div ref={labelRef} hidden className="pointer-events-none absolute left-0 top-0 z-10 max-w-[240px] rounded-control bg-surface px-2.5 py-1.5 shadow-[var(--shadow-pop)] ring-1 ring-line">
         <div className="truncate text-[12.5px] font-semibold text-ink" />
         <div className="mt-0.5 truncate text-[11.5px] text-ink-4" />
       </div>

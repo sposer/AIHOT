@@ -240,7 +240,7 @@ export default function FeedbackPage() {
           </div>
 
           <Presence show={state.kind === "error"} enter="anim-notice-in" exit="anim-fade-out" duration={160}>
-            <p role="alert" className="rounded-tile bg-hot-soft px-3.5 py-2.5 text-[13px] text-hot">
+            <p role="alert" className="rounded-tile bg-hot-soft px-3.5 py-2.5 text-[13px] text-hot-ink">
               {state.kind === "error" ? state.message : ""}
             </p>
           </Presence>

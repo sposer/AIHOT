@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { IconMonitor, IconMoon, IconSun } from "../icons";
-import { resolvedTheme, setThemePreference, useThemePreference, type ThemePreference } from "../../lib/local-state";
+import { setThemePreference, useThemePreference, type ThemePreference } from "../../lib/local-state";
 
 type Choice = "dark" | "system" | "light";
 
@@ -20,10 +20,7 @@ export function ThemeSwitch({ className = "" }: { className?: string }) {
 
   const choose = (key: Choice) => {
     const nextPref: ThemePreference = key === "system" ? null : key;
-    const apply = () => {
-      setThemePreference(nextPref);
-      document.documentElement.setAttribute("data-theme", resolvedTheme(nextPref));
-    };
+    const apply = () => setThemePreference(nextPref);
     const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown };
     if (doc.startViewTransition && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) doc.startViewTransition(apply);
     else apply();

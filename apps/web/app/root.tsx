@@ -14,7 +14,7 @@ import { RingMark, Wordmark } from "./components/Logo";
 import { DomainSwitcher } from "./components/shell/DomainSwitcher";
 import { useDomainNavigation } from "./components/shell/nav";
 import { Button, buttonClass } from "./components/ui/Controls";
-import { THEME_BOOT_SCRIPT } from "./lib/local-state";
+import { THEME_BOOT_SCRIPT, THEME_COLORS, useThemeSync } from "./lib/local-state";
 import { apiGet, routeHeaders } from "./lib/api.server";
 import { useHydratedFlag } from "./lib/hydration";
 
@@ -41,13 +41,14 @@ export async function loader({ request }: Route.LoaderArgs) {
 export const shouldRevalidate: ShouldRevalidateFunction = () => false;
 
 export function Layout({ children }: { children: React.ReactNode }) {
+  useThemeSync();
   return (
     <html lang={SITE.locale} suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-        <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f7f7" />
-        <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111111" />
+        <meta name="theme-color" media="(prefers-color-scheme: light)" content={THEME_COLORS.light} />
+        <meta name="theme-color" media="(prefers-color-scheme: dark)" content={THEME_COLORS.dark} />
         <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
         <Meta />
         <Links />

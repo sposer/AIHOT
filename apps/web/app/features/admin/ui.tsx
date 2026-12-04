@@ -47,11 +47,11 @@ export function Stat({ label, value, hint, tone }: { label: ReactNode; value: Re
 
 type Tone = "ok" | "warn" | "bad" | "muted" | "accent" | "info";
 const TONES: Record<Tone, string> = {
-  ok: "bg-ok/10 text-ok ring-ok/20",
-  warn: "bg-amber/10 text-amber ring-amber/25",
-  bad: "bg-hot-soft text-hot ring-hot/25",
+  ok: "bg-ok-soft text-ok-ink ring-ok/20",
+  warn: "bg-amber-soft text-amber-ink ring-amber/25",
+  bad: "bg-hot-soft text-hot-ink ring-hot/25",
   muted: "bg-bg-sunk text-ink-3 ring-line",
-  accent: "bg-accent-soft text-accent ring-accent/20",
+  accent: "bg-accent-soft text-accent-ink ring-accent/20",
   info: "bg-surface-2 text-ink-2 ring-line-strong",
 };
 
@@ -136,7 +136,7 @@ type ButtonTone = "primary" | "secondary" | "danger" | "ghost";
 const BTN: Record<ButtonTone, string> = {
   primary: "bg-ink text-bg hover:opacity-85",
   secondary: "bg-surface text-ink ring-1 ring-line-strong hover:bg-bg-sunk",
-  danger: "bg-hot text-white hover:opacity-90",
+  danger: "bg-hot text-hot-contrast hover:opacity-90",
   ghost: "text-ink-2 hover:bg-bg-sunk",
 };
 

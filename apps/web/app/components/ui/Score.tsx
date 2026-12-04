@@ -3,7 +3,7 @@
  * the accent, solid ones (70+) on the quiet grey, the rest as plain text.
  */
 const TIERS = [
-  { min: 85, className: "bg-accent-soft text-accent ring-accent/20" },
+  { min: 85, className: "bg-accent-soft text-accent-ink ring-accent/20" },
   { min: 70, className: "bg-bg-sunk text-ink-2 ring-line dark:bg-bg-muted/60" },
   { min: 0, className: "text-ink-4 ring-line-soft" },
 ];

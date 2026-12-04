@@ -1,8 +1,8 @@
 import { data as routeData, Link, useLoaderData } from "react-router";
 import type { TopicSummary } from "@aihot/contracts/site";
 import { ENABLED_DOMAIN_KEYS, DOMAIN_LABELS, isDomainKey } from "@aihot/contracts/taxonomy";
-import { loadOr404, queryString } from "../lib/api.server";
-import { listPath, pageMeta } from "../lib/seo";
+import { loadOr404, queryString, routeHeaders } from "../lib/api.server";
+import { listPath, pageMeta, scopedTitle } from "../lib/seo";
 
 export async function loader({ request }: { request: Request }) {
   const domain = new URL(request.url).searchParams.get("domain");
@@ -15,7 +15,7 @@ export function meta({ loaderData }: { loaderData: Awaited<ReturnType<typeof loa
   const domain = isDomainKey(loaderData?.domain) ? loaderData.domain : null;
   const domains = ENABLED_DOMAIN_KEYS.map((key) => DOMAIN_LABELS[key]).join("、");
   return pageMeta({
-    title: "主题",
+    title: scopedTitle("主题", domain),
     description: domain
       ? `${DOMAIN_LABELS[domain]}领域的主题，按机构与主体、专业方向、内容形态浏览。`
       : `按机构与主体、专业方向、内容形态浏览${domains ? `${domains}等领域` : "各领域"}的主题动态。`,
@@ -24,8 +24,8 @@ export function meta({ loaderData }: { loaderData: Awaited<ReturnType<typeof loa
   });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=600" };
+export function headers({ errorHeaders }: { errorHeaders?: Headers }) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=600" }, errorHeaders);
 }
 
 const GROUPS = [

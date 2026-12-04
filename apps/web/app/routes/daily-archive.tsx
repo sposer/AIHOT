@@ -1,8 +1,8 @@
-import { SITE, withSubject } from "@aihot/industry/site";
+import { SITE } from "@aihot/industry/site";
 import { Link, useLoaderData } from "react-router";
 import type { ReportIndexEntry } from "@aihot/contracts/site";
-import { apiGet, queryString } from "../lib/api.server";
-import { pageMeta } from "../lib/seo";
+import { loadOr404, queryString, routeHeaders } from "../lib/api.server";
+import { pageMeta, scopedTitle } from "../lib/seo";
 import { beijingDate, beijingWeekday } from "../lib/format";
 import { ReportLayout } from "../features/report/ReportLayout";
 import { archiveGroups, latestScope, reportPath, reportArchivePath, reportTitle } from "../features/report/format";
@@ -11,17 +11,18 @@ import { Nameplate } from "../features/report/Nameplate";
 
 export async function loader({ request, params }: { request: Request; params: { domain?: string } }) {
   const scope = latestScope(params.domain);
-  const { items: index } = await apiGet<{ items: ReportIndexEntry[] }>(`/api/site/reports/daily${queryString({ domain: scope === "all" ? null : scope })}`, { signal: request.signal });
+  const { items: index } = await loadOr404<{ items: ReportIndexEntry[] }>(`/api/site/reports/daily${queryString({ domain: scope === "all" ? null : scope })}`, { signal: request.signal });
   return { scope, index, today: beijingDate(Date.now()) };
 }
 
 export function meta({ loaderData }: { loaderData: Awaited<ReturnType<typeof loader>> | undefined }) {
   const scope = loaderData?.scope ?? "all";
-  return pageMeta({ title: `${reportTitle("daily")} · 历史存档`, description: `${SITE.name} 历史日报，按日期归档。`, path: reportArchivePath(scope), image: "/og/pages/daily.png" });
+  const edition = scopedTitle(reportTitle("daily"), scope);
+  return pageMeta({ title: `${edition} · 历史存档`, description: `按日期浏览 ${SITE.name} 历期${edition}，查阅当日要闻。`, path: reportArchivePath(scope), image: "/og/pages/daily.png", noindex: !loaderData?.index.length });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" };
+export function headers({ errorHeaders }: { errorHeaders?: Headers }) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=300" }, errorHeaders);
 }
 
 export default function DailyArchive() {

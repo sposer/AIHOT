@@ -2,8 +2,8 @@ import { data as routeData, Link, useLoaderData } from "react-router";
 import type { Route } from "./+types/hot";
 import type { HotEntryView, HotResponse } from "@aihot/contracts/site";
 import { ENABLED_DOMAIN_KEYS, DOMAIN_LABELS, isDomainKey } from "@aihot/contracts/taxonomy";
-import { loadOr404, queryString } from "../lib/api.server";
-import { listPath, pageMeta } from "../lib/seo";
+import { loadOr404, queryString, routeHeaders } from "../lib/api.server";
+import { listPath, pageMeta, scopedTitle } from "../lib/seo";
 import { monthDayTime, shortSourceName } from "../lib/format";
 import { Badge } from "../components/ui/Badge";
 import { EmptyState } from "../components/ui/Page";
@@ -23,7 +23,7 @@ export function meta({ loaderData }: Route.MetaArgs) {
   const domain = isDomainKey(loaderData?.domain) ? loaderData.domain : null;
   const subjects = ENABLED_DOMAIN_KEYS.length ? `${ENABLED_DOMAIN_KEYS.map((key) => DOMAIN_LABELS[key]).join("、")}等领域` : "全站";
   return pageMeta({
-    title: "热点",
+    title: scopedTitle("热点", domain),
     description: domain
       ? `过去 48 小时，${DOMAIN_LABELS[domain]}领域讨论最多的事件：热度指数、趋势与组成热度的公开来源。`
       : `过去 48 小时，${subjects}讨论最多的事件：热度指数、趋势与组成热度的公开来源。`,
@@ -32,8 +32,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
   });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=120, stale-while-revalidate=60" };
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=120, stale-while-revalidate=60" }, errorHeaders);
 }
 
 const BADGES: Record<HotEntryView["badges"][number], { label: string; tone: "hot" | "accent" | "amber"; hint: string }> = {

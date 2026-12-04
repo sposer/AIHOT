@@ -6,10 +6,11 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CATEGORY_KEYS } from "@aihot/contracts/taxonomy";
+import { CATEGORY_KEYS, DOMAIN_LABELS } from "@aihot/contracts/taxonomy";
+import { SITE } from "@aihot/industry/site";
 import type { ReportKind } from "@aihot/contracts/site";
 import { load } from "cheerio";
-import { releaseBoundCache } from "../app/lib/api.server.ts";
+import { loadOr404, releaseBoundCache } from "../app/lib/api.server.ts";
 
 let web: ChildProcess;
 let origin: string;
@@ -49,6 +50,7 @@ const api = createServer((req, res) => {
   if (url.pathname === "/api/site/pool") {
     if (url.searchParams.get("q") === "unavailable") {
       res.statusCode = 503;
+      res.setHeader("Retry-After", "5");
       return res.end(JSON.stringify({ code: "temporarily_unavailable" }));
     }
     const domain = url.searchParams.get("domain");
@@ -94,12 +96,19 @@ const api = createServer((req, res) => {
   }));
   if (url.pathname === "/api/site/echo-client") return res.end(JSON.stringify({ forwarded: req.headers["x-forwarded-for"], real: req.headers["x-real-ip"] }));
   if (url.pathname === "/api/site/items/long-lived") return res.end(JSON.stringify({ id: "long-lived", title: "t" }));
-  if (url.pathname === "/api/site/items/medical-item") return res.end(JSON.stringify({
-    ...feedItem, revision: 1, originalTitle: null, source: { id: "source", name: "Source", kind: "rss", firstParty: true, iconUrl: null },
-    links: { aihot: "/items/medical-item", original: "https://example.org/medical" }, discoveredAt: feedItem.timelineAt,
-    readingMode: "summary-only", author: null, language: "zh", body: null, outline: [], relatedStories: [{ publicId: "scoped-story", title: "Clinical story" }],
-    indexable: true, markdownAvailable: false, group: null, story: null, hasTranslation: false, bodyLanguage: "zh",
-  }));
+  const itemRoute = /^\/api\/site\/items\/(medical-item|x-post|unindexed)(\/original)?$/.exec(url.pathname);
+  if (itemRoute) {
+    const [, id, original] = itemRoute;
+    const isX = id === "x-post";
+    return res.end(JSON.stringify({
+      ...feedItem, id, revision: 1, originalTitle: "Original headline", source: { id: "source", name: "Source", kind: "rss", firstParty: true, iconUrl: null },
+      links: { aihot: `/items/${id}`, original: "https://example.org/medical" }, discoveredAt: "2026-09-28T12:00:00Z",
+      readingMode: "full", author: isX ? null : "Researcher", language: "en", outline: [], relatedStories: [{ publicId: "scoped-story", title: "Clinical story" }],
+      body: { original: original ? "<p>Original body</p>" : null, zh: original ? null : "<p>译文</p>", zhKind: "translation", complete: true },
+      channel: isX ? "x" : "news", x: isX ? { authorName: "Poster", handle: "poster", media: [] } : null,
+      indexable: id !== "unindexed", markdownAvailable: false, group: null, story: null, hasTranslation: true, bodyLanguage: original ? "original" : "zh",
+    }));
+  }
   if (url.pathname === "/api/site/contact") return res.end(JSON.stringify({ wechatQr: "/qr.png", feishuQr: "/qr.png" }));
   if (url.pathname === "/api/site/stories/merged") {
     res.statusCode = 308;
@@ -178,6 +187,19 @@ test("HTML and navigation share freshness; cookies do not personalize public res
   assert.ok(apiCookies.every((cookie) => !cookie));
 });
 
+test("unavailable loader responses preserve upstream Retry-After, including an HTTP-date", async (t) => {
+  for (const hint of ["5", "Wed, 21 Oct 2026 07:28:00 GMT"]) {
+    const fetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503, headers: { "Retry-After": hint } }));
+    try {
+      await assert.rejects(loadOr404("/api/site/pool"), (error: { init: ResponseInit }) => {
+        assert.equal(error.init.status, 503);
+        assert.equal(new Headers(error.init.headers).get("Retry-After"), hint);
+        return true;
+      });
+    } finally { fetch.mock.restore(); }
+  }
+});
+
 test("missing routes cannot be hidden by a root-only request; errors and redirects stay uncached", async () => {
   const path = "/all/medical?q=unavailable&tag=%E4%B8%B4%E5%BA%8A%E7%A0%94%E7%A9%B6&channel=firstParty";
   const unavailable = await fetch(origin + path);
@@ -185,6 +207,12 @@ test("missing routes cannot be hidden by a root-only request; errors and redirec
   assert.equal(new URL(unavailable.url).pathname + new URL(unavailable.url).search, path);
   assert.equal(unavailable.headers.get("Location"), null);
   assert.equal(unavailable.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(unavailable.headers.get("Retry-After"), "5");
+  const unavailableData = await fetch(`${origin}/all/medical.data?q=unavailable`);
+  assert.equal(unavailableData.status, 503);
+  assert.equal(unavailableData.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(unavailableData.headers.get("Retry-After"), "5");
+  await unavailableData.text();
   const page = load(await unavailable.text());
   assert.ok(page("main button:not([aria-haspopup])").length > 0);
   assert.ok(page("nav[aria-label='主导航'] a[href='/all/medical']").length > 0);
@@ -281,10 +309,12 @@ test("the edge may keep a page longer than browsers, which a withdrawal purge ca
 });
 
 test("browser caching preserves noindex and private sign-in responses", async () => {
-  const feedback = await fetch(origin + "/feedback");
-  assert.equal(feedback.status, 200);
-  assert.match(await feedback.text(), /name="robots" content="noindex/);
-  assert.equal(feedback.headers.get("Cache-Control"), "public, max-age=300, s-maxage=300, must-revalidate");
+  for (const path of ["/feedback", "/starred"]) {
+    const page = await fetch(origin + path);
+    assert.equal(page.status, 200, path);
+    assert.match(await page.text(), /name="robots" content="noindex/);
+    assert.equal(page.headers.get("Cache-Control"), "public, max-age=300, s-maxage=300, must-revalidate");
+  }
   const login = await fetch(origin + "/admin/login");
   assert.equal(login.status, 200);
   assert.equal(login.headers.get("Cache-Control"), "private, no-store");
@@ -351,9 +381,9 @@ test("domain pages and editions retain their scope through SSR, navigation and c
     assert.equal(new URL(canonicalOf(html)!).pathname, pathname);
     const expectedTitle = new Map([
       ["/all/medical", "动态 · MyHOT"],
-      ["/daily/medical", "日报 · MyHOT"],
-      ["/daily/medical/2026-09-28", "日报 2026-09-28 · MyHOT"],
-      ["/daily/medical/archive", "日报 · 历史存档 · MyHOT"],
+      ["/daily/medical", "医疗日报 · MyHOT"],
+      ["/daily/medical/2026-09-28", "医疗日报 2026-09-28 · MyHOT"],
+      ["/daily/medical/archive", "医疗日报 · 历史存档 · MyHOT"],
     ]).get(pathname);
     if (expectedTitle) assert.equal(page("title").text(), expectedTitle);
     if (pathname === "/all/medical") assert.equal(page("h1").first().text().trim(), "动态");
@@ -378,7 +408,7 @@ test("domain pages and editions retain their scope through SSR, navigation and c
       const res = await fetch(`${origin}/${kind}/${scope}/${reportKeys[kind][2]}`);
       assert.equal(res.status, 200);
       const $ = load(await res.text());
-      assert.equal($("title").text(), `${label} ${reportKeys[kind][2]} · MyHOT`);
+      assert.equal($("title").text(), `${scope === "medical" ? "医疗" : ""}${label} ${reportKeys[kind][2]} · MyHOT`);
       const neighbours = $(`nav[aria-label="${kind === "daily" ? "前后日报" : "前后各期"}"]`);
       for (const key of [reportKeys[kind][1]!, reportKeys[kind][3]!]) {
         const selector = `a[href="/${kind}/${scope}/${key}"]`;
@@ -410,7 +440,7 @@ test("scoped shell and content links forward hot, story and topic scope", async 
     pages.push(load(await res.text()));
   }
   const [all, hot, story, topics, topic, selected, item] = pages;
-  assert.equal(hot!("title").text(), "热点 · MyHOT");
+  assert.equal(hot!("title").text(), "医疗热点 · MyHOT");
   assert.equal(hot!("h1").first().text().trim(), "热点");
   for (const page of pages) {
     const nav = page("nav[aria-label='主导航']");
@@ -448,6 +478,91 @@ test("scoped shell and content links forward hot, story and topic scope", async 
   }));
 });
 
+const htmlPage = async (pathname: string) => {
+  const res = await fetch(origin + pathname);
+  assert.equal(res.status, 200, pathname);
+  return load(await res.text());
+};
+function schema($: ReturnType<typeof load>, type: string) {
+  return $("head script[type='application/ld+json']").toArray().flatMap((el) => JSON.parse($(el).text())).find((node) => node["@type"] === type);
+}
+
+test("SSR advertises site search and distinguishes original authors from the publisher of the page", async () => {
+  const home = await htmlPage("/");
+  const base = new URL(home("link[rel=canonical]").attr("href")!).origin;
+  assert.equal(schema(home, "Organization").name, SITE.organization.name);
+  const search = schema(home, "WebSite").potentialAction;
+  assert.equal(search["@type"], "SearchAction");
+  assert.equal(search.target.urlTemplate, `${base}/all?q={search_term_string}`);
+  assert.equal(home("h1").length, 1);
+  assert.equal(home("h1").closest(".hidden").length, 0);
+  const item = await htmlPage("/items/medical-item");
+  const article = schema(item, "Article");
+  assert.equal(article.headline, feedItem.title);
+  assert.deepEqual(article.author, { "@type": "Person", name: "Researcher" });
+  assert.equal(article.creditText, feedItem.source.name);
+  assert.equal(article.publisher.name, SITE.organization.name);
+  assert.equal(article.datePublished, feedItem.publishedAt);
+  assert.equal(article.isBasedOn, "https://example.org/medical");
+  assert.equal(article.mainEntityOfPage["@id"], item("link[rel=canonical]").attr("href"));
+  assert.equal(article.image, `${base}/og/items/medical-item.png`);
+  assert.equal(item("meta[property='og:image:type']").attr("content"), "image/png");
+  const alt = item("meta[property='og:image:alt']").attr("content");
+  assert.ok(alt && item("meta[name='twitter:image:alt']").attr("content") === alt);
+  assert.equal(item("meta[property='article:published_time']").attr("content"), feedItem.publishedAt);
+  assert.deepEqual(item("meta[property='article:tag']").map((_, el) => item(el).attr("content")).get(), feedItem.tags);
+  assert.deepEqual(schema(item, "BreadcrumbList").itemListElement.map((e: { item: string }) => e.item), [`${base}/`, `${base}/items/medical-item`]);
+  assert.equal(item("article p[lang=en]").text(), "Original headline");
+  assert.notEqual(item("article .prose").attr("lang"), "en", "do not mark a translation as the original language");
+  const original = await htmlPage("/items/medical-item/original");
+  assert.equal(original("article .prose").attr("lang"), "en");
+  assert.equal(original("link[rel=canonical]").attr("href"), `${base}/items/medical-item`);
+  const post = await htmlPage("/items/x-post");
+  assert.equal(post("h1").length, 1);
+  assert.equal(post("h1").text(), feedItem.title);
+  assert.equal(schema(post, "Article").author.name, "Poster");
+  const excluded = await htmlPage("/items/unindexed");
+  assert.equal(excluded("meta[name=robots]").attr("content"), "noindex, follow");
+  assert.equal(schema(excluded, "Article"), undefined);
+  const report = await htmlPage("/daily/medical/2026-09-28");
+  const news = schema(report, "NewsArticle");
+  assert.equal(news.headline, "edition-medical");
+  assert.equal(news.author.name, SITE.organization.name);
+  assert.equal(news.publisher.name, SITE.organization.name);
+  assert.equal(news.image, report("meta[property='og:image']").attr("content"));
+  assert.equal(news.mainEntityOfPage["@id"], `${base}/daily/medical/2026-09-28`);
+  assert.equal(news.datePublished, "2026-09-28T00:00:00Z");
+  assert.equal(news.dateModified, report("meta[property='article:modified_time']").attr("content"));
+  assert.equal(news.articleSection, report("meta[property='article:section']").attr("content"));
+  const topic = await htmlPage("/topics/scoped-topic/page/2?domain=medical");
+  const crumbs = schema(topic, "BreadcrumbList").itemListElement;
+  assert.equal(crumbs.at(-2).item, `${base}/topics/scoped-topic?domain=medical`);
+  assert.equal(crumbs.at(-1).item, topic("link[rel=canonical]").attr("href"));
+});
+
+test("domain hubs remain indexable; applied facets and empty pool pages carry honest canonical and robots tags", async () => {
+  for (const [overview, scoped] of [["/", "/?domain=medical"], ["/hot", "/hot?domain=medical"], ["/topics", "/topics?domain=medical"],
+    ["/daily", "/daily/medical"], ["/daily/archive", "/daily/medical/archive"], ["/daily/all/2026-09-28", "/daily/medical/2026-09-28"]]) {
+    const root = await htmlPage(overview), domain = await htmlPage(scoped);
+    assert.notEqual(domain("title").text(), root("title").text());
+    assert.ok(domain("title").text().includes(DOMAIN_LABELS.medical));
+    assert.notEqual(domain("meta[name=description]").attr("content"), root("meta[name=description]").attr("content"));
+    assert.equal(domain("meta[name=robots]").attr("content"), undefined);
+  }
+  for (const path of ["/", "/all"]) {
+    const $ = await htmlPage(`${path}?tag=${"x".repeat(90)}&channel=firstParty&utm_source=ignored`);
+    const canonical = new URL($("link[rel=canonical]").attr("href")!);
+    assert.deepEqual(Object.fromEntries(canonical.searchParams), { tag: "x".repeat(60), channel: "firstParty" });
+    assert.equal($("meta[name=robots]").attr("content"), "noindex, follow");
+  }
+  const empty = await htmlPage("/all?page=3");
+  assert.equal(empty("h1").length, 1);
+  assert.equal(empty("meta[name=robots]").attr("content"), "noindex, follow");
+  assert.equal(new URL(empty("meta[property='og:image']").attr("content")!).pathname, "/og/pages/all.png");
+  const full = await htmlPage("/all/medical?page=2");
+  assert.equal(full("meta[name=robots]").attr("content"), undefined);
+});
+
 test("daily archive stays available in desktop and phone navigation with empty or short histories", async () => {
   try {
     for (const count of [0, 2]) {
@@ -455,6 +570,9 @@ test("daily archive stays available in desktop and phone navigation with empty o
       const res = await fetch(origin + "/daily/medical");
       assert.equal(res.status, 200);
       const $ = load(await res.text());
+      assert.equal($("h1").length, 1);
+      assert.ok($("h1").text().trim());
+      assert.equal($("meta[name=robots]").attr("content"), count === 0 ? "noindex, follow" : undefined);
       const kinds = $("nav[aria-label='切换日报、周报、月报']");
       const phone = kinds.parents(".lg\\:hidden").first();
       assert.equal(phone.find("a[href='/daily/medical/archive']").length, 1);

@@ -7,8 +7,8 @@ const API_BASE = process.env.API_BASE_URL || "http://127.0.0.1:3001";
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string | null;
-  readonly retryAfter: number | null;
-  constructor(status: number, code: string | null, retryAfter: number | null) {
+  readonly retryAfter: string | null;
+  constructor(status: number, code: string | null, retryAfter: string | null) {
     super(`api ${status} ${code ?? ""}`);
     this.status = status;
     this.code = code;
@@ -28,8 +28,7 @@ export async function apiGet<T>(path: string, init?: { signal?: AbortSignal; hea
     } catch {
       // not JSON
     }
-    const retry = res.headers.get("retry-after");
-    throw new ApiError(res.status, code, retry ? Number(retry) : null);
+    throw new ApiError(res.status, code, res.headers.get("Retry-After"));
   }
   res.headers.forEach((value, name) => init?.responseHeaders?.set(name, value));
   return (await res.json()) as T;
@@ -45,7 +44,8 @@ export async function loadOr404<T>(path: string, opts: { responseHeaders?: Heade
       if (error.status === 404) throw data({ message: "not_found" }, { status: 404 });
       if (error.status === 400) throw data({ message: "bad_request" }, { status: 400 });
     }
-    throw data({ message: "unavailable" }, { status: 503 });
+    const retryAfter = error instanceof ApiError ? error.retryAfter : null;
+    throw data({ message: "unavailable" }, { status: 503, headers: retryAfter === null ? undefined : { "Retry-After": retryAfter } });
   }
 }
 
@@ -54,6 +54,14 @@ export function queryString(params: Record<string, string | number | null | unde
   for (const [k, v] of Object.entries(params)) if (v !== null && v !== undefined && v !== "") sp.set(k, String(v));
   const s = sp.toString();
   return s ? `?${s}` : "";
+}
+
+/** Preserve upstream Retry-After across both document ErrorBoundary and single-fetch error responses. */
+export function routeHeaders(base: HeadersInit | undefined, errorHeaders?: Headers): Headers {
+  const headers = new Headers(base);
+  const retryAfter = errorHeaders?.get("Retry-After");
+  if (retryAfter) headers.set("Retry-After", retryAfter);
+  return headers;
 }
 
 /**

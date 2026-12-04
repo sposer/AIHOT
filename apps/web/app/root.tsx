@@ -15,7 +15,7 @@ import { DomainSwitcher } from "./components/shell/DomainSwitcher";
 import { useDomainNavigation } from "./components/shell/nav";
 import { Button, buttonClass } from "./components/ui/Controls";
 import { THEME_BOOT_SCRIPT } from "./lib/local-state";
-import { apiGet } from "./lib/api.server";
+import { apiGet, routeHeaders } from "./lib/api.server";
 import { useHydratedFlag } from "./lib/hydration";
 
 export const links: Route.LinksFunction = () => [
@@ -66,6 +66,10 @@ export function meta({ error }: Route.MetaArgs) {
   if (!error) return [];
   const notFound = isRouteErrorResponse(error) && error.status === 404;
   return [{ title: titled(notFound ? "页面不存在" : "暂时无法加载") }, { name: "robots", content: "noindex" }];
+}
+
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders(undefined, errorHeaders);
 }
 
 /** Sidebar, main column and phone tab bar around a page (or an error). */

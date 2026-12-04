@@ -57,10 +57,9 @@ function robotsTxt(): string {
     "User-agent: *",
     "Allow: /api/v1/",
     "Allow: /api/mcp",
+    "Allow: /api/img-proxy",
     "Disallow: /api/",
-    "Disallow: /admin/",
-    "Disallow: /starred",
-    "Disallow: /feedback",
+    "Disallow: /admin",
     "",
     `Sitemap: ${config.siteUrl}/sitemap.xml`,
     "",
@@ -112,15 +111,18 @@ async function openApiJson(): Promise<string> {
 }
 
 export function registerStatic(app: FastifyInstance) {
-  app.get("/sitemap.xml", async (req, reply) => {
+  async function sendSitemap(req: FastifyRequest, reply: FastifyReply, name?: string) {
     try {
-      const xml = await sitemapXml();
+      const xml = await sitemapXml(name);
+      if (xml === null) return reply.code(404).send("Sitemap not found");
       return sendTextWithEtag(req, reply, xml, { etagPrefix: "sitemap", cacheControl: "public, max-age=0, s-maxage=300, must-revalidate", contentType: "application/xml" });
     } catch (error) {
       req.log.error({ err: error }, "sitemap unavailable");
       return reply.code(503).header("Retry-After", "300").header("Cache-Control", "no-store").send("Sitemap temporarily unavailable");
     }
-  });
+  }
+  app.get("/sitemap.xml", (req, reply) => sendSitemap(req, reply));
+  app.get<{ Params: { name: string } }>("/sitemaps/:name", (req, reply) => sendSitemap(req, reply, req.params.name));
 
   app.get("/llms.txt", async (req, reply) => {
     const text = llmsTxt(await loadLlmsAvailability());

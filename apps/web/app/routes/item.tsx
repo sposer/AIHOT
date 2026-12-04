@@ -1,9 +1,10 @@
-import { SITE, withSubject } from "@aihot/industry/site";
+import { SITE } from "@aihot/industry/site";
+import { CATEGORY_LABELS } from "@aihot/contracts/taxonomy";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLoaderData, useNavigate } from "react-router";
 import type { Route } from "./+types/item";
 import type { SiteItemDetail } from "@aihot/contracts/site";
-import { loadOr404 } from "../lib/api.server";
+import { loadOr404, routeHeaders } from "../lib/api.server";
 import { breadcrumbLd, pageMeta, siteUrl, titled } from "../lib/seo";
 import { fullDateTime, relativeTime } from "../lib/format";
 import { markRead } from "../lib/local-state";
@@ -30,23 +31,30 @@ export async function loader({ params, request }: Route.LoaderArgs) {
 export function meta({ loaderData }: Route.MetaArgs) {
   if (!loaderData) return [{ title: titled("内容不存在") }, { name: "robots", content: "noindex" }];
   const { item } = loaderData;
+  const author = item.author || item.x?.authorName || item.x?.handle;
   return pageMeta({
     title: item.title,
     description: item.summary ?? undefined,
     path: `/items/${item.id}`,
     image: `/og/items/${item.id}.png`,
-    type: "article",
+    article: {
+      "@type": "Article",
+      author: author ? { "@type": "Person", name: author } : { "@type": "Organization", name: item.source.name },
+      datePublished: item.publishedAt ?? undefined,
+      articleSection: item.category ? CATEGORY_LABELS[item.category] : undefined, keywords: item.tags,
+      isBasedOn: item.links.original, creditText: item.source.name,
+    },
     noindex: !item.indexable,
     jsonLd: breadcrumbLd([
       { name: SITE.name, path: "/" },
-      { name: item.selected ? "精选" : "全部动态", path: item.selected ? "/" : "/all" },
+      ...(!item.selected ? [{ name: "全部动态", path: "/all" }] : []),
       { name: item.title, path: `/items/${item.id}` },
     ]),
   });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=120" };
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=600, stale-while-revalidate=120" }, errorHeaders);
 }
 
 /** A 2px accent line across the top that follows long bodies. */
@@ -102,6 +110,7 @@ export default function ItemPage() {
   const navigate = useNavigate();
   const hasTranslation = item.hasTranslation;
   const lang = item.bodyLanguage;
+  const originalLang = item.language && item.language !== SITE.locale ? item.language : undefined;
   const [posterRequested, setPosterRequested] = useState(false);
   const [posterOpen, setPosterOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -302,8 +311,8 @@ export default function ItemPage() {
               </span>
             )}
           </div>
-          {!isX && <h1 className="text-[26px] font-bold leading-[1.38] tracking-[-0.01em] text-ink lg:text-[32px] lg:leading-[1.34] xl:text-[36px] xl:leading-[1.3]">{item.title}</h1>}
-          {!isX && item.originalTitle && <p className="mt-2.5 text-[14px] leading-relaxed text-ink-4">{item.originalTitle}</p>}
+          <h1 className={isX ? "sr-only" : "text-[26px] font-bold leading-[1.38] tracking-[-0.01em] text-ink lg:text-[32px] lg:leading-[1.34] xl:text-[36px] xl:leading-[1.3]"}>{item.title}</h1>
+          {!isX && item.originalTitle && <p lang={originalLang} className="mt-2.5 text-[14px] leading-relaxed text-ink-4">{item.originalTitle}</p>}
 
           {item.summary && (
             <section className={isX ? "mt-4" : "mt-7 xl:mt-8"}>
@@ -347,7 +356,7 @@ export default function ItemPage() {
               {hasTranslation && lang === "zh" && !item.body.complete && (
                 <p className="mb-5 rounded-control bg-bg-sunk px-3 py-2 text-[13px] text-ink-3">译文尚不完整，完整内容请切换到原文。</p>
               )}
-              <div className="prose" dangerouslySetInnerHTML={{ __html: bodyHtml }} />
+              <div lang={lang === "original" || item.body.zhKind === "original" ? originalLang : undefined} className="prose" dangerouslySetInnerHTML={{ __html: bodyHtml }} />
             </section>
           )}
 

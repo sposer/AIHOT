@@ -5,7 +5,7 @@ import type { Route } from "./+types/story";
 import type { StoryDetail, StoryReportView } from "@aihot/contracts/site";
 import { isDomainKey } from "@aihot/contracts/taxonomy";
 import { data as routeData } from "react-router";
-import { queryString } from "../lib/api.server";
+import { queryString, routeHeaders } from "../lib/api.server";
 import { breadcrumbLd, listPath, pageMeta, titled } from "../lib/seo";
 import { beijingDate, beijingTime, monthDayTime, relativeTime, shortSourceName } from "../lib/format";
 import { HeatChart } from "../features/story/HeatChart";
@@ -25,7 +25,10 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
   if (res.status === 404) throw routeData({ message: "not_found" }, { status: 404 });
   if (res.status === 400) throw routeData({ message: "bad_request" }, { status: 400 });
-  if (!res.ok) throw routeData({ message: "unavailable" }, { status: 503 });
+  if (!res.ok) {
+    const retryAfter = res.headers.get("Retry-After");
+    throw routeData({ message: "unavailable" }, { status: 503, headers: retryAfter === null ? undefined : { "Retry-After": retryAfter } });
+  }
   return { story: (await res.json()) as StoryDetail, domain };
 }
 
@@ -44,8 +47,8 @@ export function meta({ loaderData }: Route.MetaArgs) {
   });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" };
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=120" }, errorHeaders);
 }
 
 const STATUS = {

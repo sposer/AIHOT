@@ -65,4 +65,8 @@ test("topic counts and page boundaries are domain-scoped, deduplicated and relea
   assert.deepEqual(policy.items.map((i: { id: string }) => i.id), [medical[0]]);
   assert.equal((await app.inject({ method: "GET", url: `/api/site/topics/${TOPIC}?domain=ai&page=2` })).statusCode, 404);
   assert.equal((await app.inject({ method: "GET", url: "/api/site/topics?domain=unknown" })).statusCode, 400);
+  const sitemap = await app.inject({ method: "GET", url: "/sitemaps/topics.xml" });
+  assert.equal(sitemap.statusCode, 200);
+  assert.ok(sitemap.body.includes(`/topics/${TOPIC}</loc>`) && sitemap.body.includes(`/topics/${TOPIC}/page/2</loc>`));
+  assert.ok(!sitemap.body.includes(`/topics/${TOPIC}/page/3</loc>`));
 });

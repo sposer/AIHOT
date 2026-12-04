@@ -24,7 +24,7 @@ const MACHINE: Array<[path: string, type: RegExp]> = [
   ["/feed/all.xml", /xml/],
   ["/llms.txt", /text\/plain/],
   ["/robots.txt", /text\/plain/],
-  ["/sitemap.xml", /xml/],
+  ["/sitemaps/core.xml", /xml/],
   ["/manifest.webmanifest", /manifest/],
   ["/openapi-v1.json", /json/],
   ["/og/site.png", /image\/png/],
@@ -51,6 +51,7 @@ async function check(path: string, expect: (res: Response, body: string) => stri
 
 for (const path of PAGES) await check(path, (_res, body) => (body.includes(SITE.name) ? null : `the page does not name ${SITE.name}`));
 for (const [path, type] of MACHINE) await check(path, (res) => (type.test(res.headers.get("content-type") ?? "") ? null : `content-type ${res.headers.get("content-type")}`));
+await check("/sitemap.xml", (res, body) => /xml/.test(res.headers.get("content-type") ?? "") && body.includes("<sitemapindex ") && body.includes("/sitemaps/core.xml</loc>") ? null : "expected a sitemap index linking the core sitemap");
 // MCP: the handshake answers with the site's server name.
 const mcp = await fetch(`${base}/api/mcp`, {
   method: "POST",

@@ -3,8 +3,8 @@ import { data as responseData, Link, useLoaderData, useNavigation, useSearchPara
 import type { Route } from "./+types/all";
 import type { PoolResponse } from "@aihot/contracts/site";
 import { DOMAIN_LABELS, isCategoryKey, isChannelKey, isDomainKey } from "@aihot/contracts/taxonomy";
-import { loadOr404, queryString } from "../lib/api.server";
-import { listPath, pageMeta } from "../lib/seo";
+import { loadOr404, queryString, routeHeaders } from "../lib/api.server";
+import { hasFeedFacets, listPath, pageMeta } from "../lib/seo";
 import { ColumnTabs, SearchField } from "../features/feed/Filters";
 import { PillTabs } from "../components/ui/Tabs";
 import { DayList, Pagination } from "../features/feed/DayList";
@@ -18,7 +18,7 @@ export async function loader({ request, params }: Route.LoaderArgs) {
   const categoryParam = url.searchParams.get("category");
   const channel = isChannelKey(channelParam) ? channelParam : "all";
   const category = categoryParam && isCategoryKey(categoryParam) ? categoryParam : null;
-  const tag = url.searchParams.get("tag")?.trim() || null;
+  const tag = url.searchParams.get("tag")?.trim().slice(0, 60) || null;
   const q = url.searchParams.get("q")?.trim().slice(0, 200) || null;
   const tab = url.searchParams.get("tab") === "relevance" ? "relevance" : null;
   const page = Math.min(Math.max(Number.parseInt(url.searchParams.get("page") ?? "1", 10) || 1, 1), 50);
@@ -37,12 +37,13 @@ export function meta({ loaderData }: Route.MetaArgs) {
     title: q ? `搜索：${q}` : "动态",
     description: `${SITE.name} 收录的${f?.domain ? DOMAIN_LABELS[f.domain] : "各领域"}动态，可按类别与标签筛选，支持中英文搜索。`,
     path: listPath(loaderData?.base ?? "/all", { channel: f && f.channel !== "all" ? f.channel : null, category: f?.category, tag: f?.tag, q, tab: f?.tab === "relevance" ? "relevance" : null, page: page > 1 ? page : null }),
-    noindex: !!q,
+    image: "/og/pages/all.png",
+    noindex: !!q || hasFeedFacets(f) || (page > 1 && !loaderData?.data.items.length),
   });
 }
 
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=30" };
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=30" }, errorHeaders);
 }
 
 function pageHref(base: string, params: URLSearchParams, page: number) {
@@ -74,25 +75,16 @@ export default function AllPage() {
 
   return (
     <div className="pb-6">
-      {/* Desktop, as on 精选: the title, then one filter row with the search field aligned on the right. */}
-      <div className="hidden lg:block">
-        <h1 className="text-[24px] font-semibold leading-[1.3] text-ink">{title ?? pageTitle}</h1>
-        <div className="mb-5 mt-4 flex items-center justify-between gap-4">
-          <ColumnTabs base={base} filters={f} layoutId="all-cat-desk" className="min-w-0" />
-          <SearchField action={base} variant="track" defaultValue={f.q ?? ""} keep={keep} />
-        </div>
+      <div className="flex items-baseline justify-between pb-3 pt-5 lg:py-0">
+        <h1 className="text-[22px] font-bold text-ink lg:text-[24px] lg:font-semibold lg:leading-[1.3]">{title ?? pageTitle}</h1>
+        {!f.q && <span className="text-[12.5px] text-ink-4 lg:hidden">今日 <span className="num">{data.todayCount}</span> 条</span>}
+      </div>
+      <div className="mb-5 mt-4 hidden items-center justify-between gap-4 lg:flex">
+        <ColumnTabs base={base} filters={f} layoutId="all-cat-desk" className="min-w-0" />
+        <SearchField action={base} variant="track" defaultValue={f.q ?? ""} keep={keep} />
       </div>
 
-      {/* Phones: title, search and the domain's subcolumns. */}
       <div className="lg:hidden">
-        <div className="flex items-baseline justify-between pb-3 pt-5">
-          <h1 className="text-[22px] font-bold text-ink">{title ?? pageTitle}</h1>
-          {!f.q && (
-            <span className="text-[12.5px] text-ink-4">
-              今日 <span className="num">{data.todayCount}</span> 条
-            </span>
-          )}
-        </div>
         <div className="mt-3">
           <SearchField action={base} variant="bar" defaultValue={f.q ?? ""} keep={keep} autoFocus={params.get("search") === "1"} />
         </div>

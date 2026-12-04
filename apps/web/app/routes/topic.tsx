@@ -3,14 +3,14 @@ import { data as routeData, Link, redirect, useLoaderData } from "react-router";
 import type { Route } from "./+types/topic";
 import type { TopicPage as TopicPageData } from "@aihot/contracts/site";
 import { isDomainKey } from "@aihot/contracts/taxonomy";
-import { loadOr404, queryString } from "../lib/api.server";
+import { loadOr404, queryString, routeHeaders } from "../lib/api.server";
 import { breadcrumbLd, listPath, pageMeta, titled } from "../lib/seo";
 import { DayList, Pagination } from "../features/feed/DayList";
 import { EmptyState, MoreLink } from "../components/ui/Page";
 
 /** Selected items of a topic: shared caches keep the page as long as its api answer (one minute). */
-export function headers() {
-  return { "Cache-Control": "public, max-age=0, s-maxage=60" };
+export function headers({ errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders({ "Cache-Control": "public, max-age=0, s-maxage=60" }, errorHeaders);
 }
 
 export async function loader({ params, request }: Route.LoaderArgs) {
@@ -35,7 +35,11 @@ export function meta({ loaderData }: Route.MetaArgs) {
     path,
     image: `/og/topics/${topic.slug}.png`,
     noindex: !topic.indexable,
-    jsonLd: breadcrumbLd([{ name: SITE.name, path: "/" }, { name: "主题", path: listPath("/topics", { domain }) }, { name: topic.name, path: listPath(`/topics/${topic.slug}`, { domain }) }]),
+    jsonLd: breadcrumbLd([
+      { name: SITE.name, path: "/" }, { name: "主题", path: listPath("/topics", { domain }) },
+      { name: topic.name, path: listPath(`/topics/${topic.slug}`, { domain }) },
+      ...(page > 1 ? [{ name: `第 ${page} 页`, path }] : []),
+    ]),
   });
 }
 

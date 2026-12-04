@@ -1,10 +1,10 @@
-import { SITE, withSubject } from "@aihot/industry/site";
+import { SITE } from "@aihot/industry/site";
 import { data as withHeaders, redirect, useLoaderData } from "react-router";
 import type { Route } from "./+types/home";
 import type { TimelineResponse } from "@aihot/contracts/site";
 import { isCategoryKey, isChannelKey, isDomainKey } from "@aihot/contracts/taxonomy";
-import { loadOr404, queryString, releaseBoundCache } from "../lib/api.server";
-import { listPath, organizationLd, pageMeta } from "../lib/seo";
+import { loadOr404, queryString, releaseBoundCache, routeHeaders } from "../lib/api.server";
+import { hasFeedFacets, listPath, organizationLd, pageMeta, scopedTitle, websiteLd } from "../lib/seo";
 import { Timeline } from "../features/feed/Timeline";
 import { HotTopics } from "../features/feed/HotTopics";
 import { ColumnTabs, SearchField, SearchIconLink } from "../features/feed/Filters";
@@ -24,20 +24,25 @@ export async function loader({ request }: Route.LoaderArgs) {
   const categoryParam = url.searchParams.get("category");
   const channel = isChannelKey(channelParam) ? channelParam : "all";
   const category = categoryParam && isCategoryKey(categoryParam) ? categoryParam : null;
-  const tag = url.searchParams.get("tag")?.trim() || null;
+  const tag = url.searchParams.get("tag")?.trim().slice(0, 60) || null;
   const upstream = new Headers();
   const data = await loadOr404<TimelineResponse>(`/api/site/timeline${queryString({ domain, channel: channel === "all" ? null : channel, category, tag })}`, { responseHeaders: upstream, signal: request.signal });
-  return withHeaders({ data, filters: { domain, channel, category, tag, topic: null } }, { headers: releaseBoundCache(data.refreshAt, 60, Date.now(), upstream) });
+  return withHeaders({ data, filters: data.filters }, { headers: releaseBoundCache(data.refreshAt, 60, Date.now(), upstream) });
 }
 
 export function meta({ loaderData }: Route.MetaArgs) {
   const f = loaderData?.filters;
   const path = listPath("/", { domain: f?.domain, channel: f && f.channel !== "all" ? f.channel : null, category: f?.category, tag: f?.tag });
-  return pageMeta({ path, jsonLd: path === "/" ? organizationLd() : undefined });
+  const title = f?.domain ? scopedTitle("精选", f.domain) : undefined;
+  return pageMeta({
+    path, title, description: title ? `${SITE.name} ${title}：按时间浏览重要报道、事件进展与每日推荐。` : undefined,
+    noindex: hasFeedFacets(f),
+    jsonLd: path === "/" ? [organizationLd(), websiteLd()] : undefined,
+  });
 }
 
-export function headers({ loaderHeaders }: Route.HeadersArgs) {
-  return loaderHeaders;
+export function headers({ loaderHeaders, errorHeaders }: Route.HeadersArgs) {
+  return routeHeaders(loaderHeaders, errorHeaders);
 }
 
 function TodayLabel() {
@@ -56,8 +61,8 @@ export default function Home() {
   const keep = { category: filters.category, tag: filters.tag, channel: filters.channel === "all" ? null : filters.channel };
   return (
     <div className="pb-6">
+      <h1 className="sr-only lg:not-sr-only lg:text-[24px] lg:font-semibold lg:leading-[1.3] lg:text-ink">精选</h1>
       <div className="hidden lg:block">
-        <h1 className="text-[24px] font-semibold leading-[1.3] text-ink">精选</h1>
         <div className="mb-5 mt-4 flex items-center justify-between gap-4">
           <ColumnTabs base="/" filters={filters} layoutId="home-cat-desk" className="min-w-0" />
           <SearchField action={searchBase} variant="track" keep={keep} />

@@ -1,6 +1,6 @@
 # 给 Agent 的说明
 
-这是一个行业热点网站框架；当前默认站名为 MyHOT，开箱配置覆盖五个领域。先读 [README](README.md)，再按任务读 `docs/` 中的 owner 文档。定制顺序见 [docs/customize.md](docs/customize.md)。
+这是一个行业热点网站框架；当前默认站名为 MyHOT，开箱配置覆盖六个领域。先读 [README](README.md)，再按任务读 `docs/` 中的 owner 文档。定制顺序见 [docs/customize.md](docs/customize.md)。
 
 ## 行业边界
 

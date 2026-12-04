@@ -265,6 +265,9 @@ test("guards: a company the input does not name is not written in; long summarie
   assert.equal(enforceIdentity(policy, { titleZh: "国务院发布政策", summaryZh: "发布了一项政策。" }).identityGuard.outcome, "pass");
   const pronoun = { title: "Patients who received treatment", text: "A study of patients who received treatment.", sourceKind: "rss" };
   assert.deepEqual(enforceIdentity(pronoun, { titleZh: "WHO 发布研究", summaryZh: "公布了一项研究。" }).identityGuard.unsupportedTitleEntityIds, ["who"]);
+  const ascend = { title: "CANN 9.2.2 版本发布", text: "发布 CANN 9.2.2 补丁版本，修复算子问题。", sourceKind: "json_list", documentUrl: "https://www.hiascend.com/productbulletins/detail/836" };
+  assert.equal(enforceIdentity(ascend, { titleZh: "华为昇腾发布 CANN 9.2.2", summaryZh: "华为昇腾发布 CANN 9.2.2 修复版本。" }).identityGuard.outcome, "pass");
+  assert.deepEqual(enforceIdentity(ascend, { titleZh: "摩尔线程发布 CANN 9.2.2", summaryZh: "发布修复版本。" }).identityGuard.unsupportedTitleEntityIds, ["mthreads"]);
   const long = "第一句交代了谁做了什么以及关键结果，这一句本身已经足够说明核心事件的来龙去脉。".repeat(3) + "第二句补充数字。".repeat(20);
   assert.ok(compactAnswerFirstSummary(long).length <= 190);
   assert.deepEqual(parseTranslateOutput("title_zh: 标题\nsummary_zh: 第一句。\n第二句。"), { titleZh: "标题", summaryZh: "第一句。\n第二句。", bodyZh: "" });

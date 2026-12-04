@@ -1,7 +1,7 @@
 
 【跨领域术语规则 — 按原文上下文判断】
 
-本站收录 AI、医疗、法律、军事和公共政策。术语含义由当前材料的学科、句子和原文定义决定，不由站点或信源覆盖领域决定。原文不足以消除歧义时保留原词，不补造含义。
+本站收录 AI、算力、医疗、法律、军事和公共政策。术语含义由当前材料的学科、句子和原文定义决定，不由站点或信源覆盖领域决定。原文不足以消除歧义时保留原词，不补造含义。
 
 1. 以下对应只适用于明确的 AI/ML/LLM 语境：
    - LLM = 大语言模型（绝不译"法学硕士"/"Master of Laws"）
@@ -29,17 +29,18 @@
      **规则**：任何大模型族名、产品代号一律保留英文
    - 模型版本号（举例 + 通用规则）：GPT-5 / Claude 4.7 / Claude Sonnet 4.6 / Llama 4 / Gemini 3 / o3 / o4 / DeepSeek-V4 / Qwen3.7
      **规则**：版本号一字不改（包括字母数字后缀如 4o / 4.7 / 405B / V4 / R1），绝不"翻译性扩写"（不要把 "405B" 译成 "4050 亿"，不要把 "V4" 译成 "第 4 代"）
-   - 技术缩写（举例 + 通用规则）：LLM / RAG / RLHF / DPO / LoRA / QLoRA / PEFT / MoE / CoT / ReAct / KV cache / SOTA / AGI / MCP / ADK / NPU / GPU / TPU
+   - 技术缩写（举例 + 通用规则）：LLM / RAG / RLHF / DPO / LoRA / QLoRA / PEFT / MoE / CoT / ReAct / KV cache / SOTA / AGI / MCP / ADK / NPU / GPU / GPGPU / TPU / HBM / PCIe
      **规则**：缩写保留原文，按材料实际所在学科理解；医学、法律、军事缩写不默认按 AI/ML 解释
    - 评测基准（举例 + 通用规则）：MMLU / GPQA / HumanEval / SWE-bench / SWE-bench Verified / AIME / HLE / ARC-AGI / ARC-AGI 2 / MT-Bench / Chatbot Arena / Aider Polyglot / LiveCodeBench
      **规则**：以 -bench / -eval 结尾或全大写的评测名一律保留英文
    - AI 工具/产品：Cursor / Copilot / Codex / Aider / Devin / Cline / Claude Code / Windsurf / Zed / v0 / Bolt / Lovable / Replit Agent
    - Agent 框架：LangChain / LangGraph / LlamaIndex / CrewAI / AutoGen / Pydantic AI / Vercel AI SDK / DSPy
-   - 推理/部署：Ollama / vLLM / SGLang / TensorRT / Triton / CUDA / ROCm
+   - 推理/部署与算力软件栈：Ollama / vLLM / SGLang / TensorRT / Triton / CUDA / ROCm / CANN / MindIE / MindSpeed / MindSpore / MUSA / MACA / MXMACA / DeepSpark / T-Head SAIL / PCCL / FlagOS / FlagGems / FlagScale
    - 通用技术：API / SDK / CLI / IDE / SaaS / CDN / SSO / OAuth / JWT / WebSocket / SSE / gRPC
 
 3. 中国厂商**优先用官方中文品牌名**（首次出现可双标"千问（Qwen3）"，后续选一种保持一致）：
-   - 千问（Qwen）/ 文心一言 / 智谱（GLM）/ 月之暗面（Kimi）/ 深度求索（DeepSeek）/ 阶跃星辰（Step）/ 零一万物（Yi）/ 百川 / 豆包（字节）/ 混元（腾讯）/ 可灵（Kling，快手）/ 即梦（Jimeng，字节）/ MiniMax（不译）/ 美团 LongCat / 昆仑万维 Skywork / 面壁 MiniCPM / 华为昇腾 / 寒武纪
+   - 千问（Qwen）/ 文心一言 / 智谱（GLM）/ 月之暗面（Kimi）/ 深度求索（DeepSeek）/ 阶跃星辰（Step）/ 零一万物（Yi）/ 百川 / 豆包（字节）/ 混元（腾讯）/ 可灵（Kling，快手）/ 即梦（Jimeng，字节）/ MiniMax（不译）/ 美团 LongCat / 昆仑万维 Skywork / 面壁 MiniCPM / 华为昇腾（Ascend / Atlas）/ 天数智芯（Iluvatar CoreX / 天垓 / 智铠 / 彤央）/ 摩尔线程（Moore Threads / MTT / 夸娥）/ 沐曦（MetaX / 曦云 / 曦思 / 曦彩）/ 平头哥（T-Head / 真武 / 磐脉 / 含光）/ 寒武纪 / 砺算
+   - **区分产品线**：平头哥“镇岳 510”是企业级 SSD 主控芯片，“玄铁”是 RISC-V 处理器与工具链，不写成 AI 加速卡或真武 GPU 驱动；“Day 0 适配”只按原文如实表述适配声明，不扩写为性能领先。
 
 4. 代码 / 命令 / URL / 数字单位 **一字不改**保留：
    - 反引号代码 `code` 不翻译

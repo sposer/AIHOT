@@ -9,7 +9,7 @@
     {
       "key": "field",
       "name": "专业方向",
-      "blurb": "按技术、医学、法律、国防与治理方向浏览"
+      "blurb": "按技术、算力、医学、法律、国防与治理方向浏览"
     },
     {
       "key": "genre",
@@ -498,9 +498,10 @@
       "tags": [
         "评测/基准"
       ],
-      "definition": "模型到底谁强：Benchmark 成绩、评测方法论争议与排行榜变化的持续记录。",
+      "definition": "模型与算力硬件到底谁强：Benchmark 成绩、实测吞吐与延迟、评测方法论争议与排行榜变化的持续记录。",
       "related": [
         "model-releases",
+        "domestic-compute",
         "papers",
         "reasoning"
       ]
@@ -591,6 +592,15 @@
     { "slug": "military-operations", "name": "军事行动", "group": "field", "tags": ["军事行动"], "definition": "军事行动、武装冲突与局势进展，区分来源声称与已核实事实。", "related": ["defence", "military-equipment"] },
     { "slug": "military-equipment", "name": "军事装备", "group": "field", "tags": ["军事装备"], "definition": "军事装备的试验、采购、交付与服役，不把装备型号当作 AI 模型版本。", "related": ["defence", "military-operations"] },
     { "slug": "policy-implementation", "name": "政策实施", "group": "field", "tags": ["政策实施"], "definition": "政策实施、配套措施、效果评估与受影响群体的进展。", "related": ["policy", "governance"] },
-    { "slug": "governance", "name": "公共治理", "group": "field", "tags": ["公共治理"], "definition": "公共服务、治理机制、政府决策与问责的持续变化。", "related": ["policy-implementation", "rights", "public-health"] }
+    { "slug": "governance", "name": "公共治理", "group": "field", "tags": ["公共治理"], "definition": "公共服务、治理机制、政府决策与问责的持续变化。", "related": ["policy-implementation", "rights", "public-health"] },
+    { "slug": "iluvatar", "name": "天数智芯", "group": "company", "entityId": "iluvatar", "tags": ["天数智芯", "entity:iluvatar"], "definition": "天数智芯（Iluvatar CoreX）的国产 GPU 进展：天垓、智铠、彤央硬件路线、DeepSpark 软件栈、模型适配与评测动态。", "related": ["domestic-compute", "driver-adaptation", "model-support"] },
+    { "slug": "mthreads", "name": "摩尔线程", "group": "company", "entityId": "mthreads", "tags": ["摩尔线程", "entity:mthreads"], "definition": "摩尔线程（Moore Threads）的全功能 GPU 与 MUSA 生态：消费级与智算显卡、torch_musa、vllm-musa 适配、驱动更新与评测。", "related": ["domestic-compute", "driver-adaptation", "benchmarks"] },
+    { "slug": "metax", "name": "沐曦", "group": "company", "entityId": "metax", "tags": ["沐曦", "entity:metax"], "definition": "沐曦股份（MetaX）的国产 GPU 与 MACA 生态：曦云、曦思、曦彩系列芯片、vLLM-metax 模型适配与集群落地进展。", "related": ["domestic-compute", "driver-adaptation", "model-support"] },
+    { "slug": "ascend", "name": "华为昇腾", "group": "company", "entityId": "ascend", "tags": ["华为昇腾", "entity:ascend"], "definition": "华为昇腾（Ascend）AI 算力与基础软件动态：昇腾芯片与 Atlas 超节点、CANN、MindIE、MindSpeed、vllm-ascend 适配与评测。", "related": ["domestic-compute", "driver-adaptation", "model-support"] },
+    { "slug": "thead", "name": "平头哥", "group": "company", "entityId": "thead", "tags": ["平头哥", "entity:thead"], "definition": "阿里平头哥（T-Head）的国产算力芯片与软件栈动态：真武 AI 芯片、T-Head SAIL、PCCL 互联库与云上算力实例进展。", "related": ["domestic-compute", "driver-adaptation", "model-support"] },
+    { "slug": "domestic-compute", "name": "国产算力", "group": "field", "tags": ["国产算力"], "definition": "中国国产算力芯片与国产显卡动态：昇腾、摩尔线程、沐曦、天数智芯、平头哥等硬件发布、量产交付与生态进展。", "related": ["ascend", "mthreads", "metax", "iluvatar", "thead"] },
+    { "slug": "driver-adaptation", "name": "驱动与软件栈", "group": "field", "tags": ["驱动适配"], "definition": "算力芯片驱动、内核模块与软件栈适配：CANN、MUSA、MACA、CoreX、SAIL、Triton/FlagGems 算子与框架兼容更新。", "related": ["domestic-compute", "model-support", "engineering"] },
+    { "slug": "model-support", "name": "模型适配", "group": "field", "tags": ["模型适配"], "definition": "国产与异构算力平台对主流大模型的支持进展：Day 0 适配、vLLM/MindIE/DeepSpark/FlagScale 推理与训练支持矩阵。", "related": ["domestic-compute", "driver-adaptation", "benchmarks"] },
+    { "slug": "compute-pricing", "name": "算力价格", "group": "field", "tags": ["算力价格"], "definition": "国产显卡与算力卡售价、云端算力租赁价格、服务器采购成本与供需价格变化的持续追踪。", "related": ["domestic-compute", "nvidia", "industry"] }
   ]
 }

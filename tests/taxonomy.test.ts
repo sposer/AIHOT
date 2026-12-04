@@ -19,6 +19,17 @@ test("all scopes offer unfiltered and first-party columns", () => {
   }
 });
 
+test("compute columns track domestic compute, drivers, model support, benchmarks, pricing and industry", () => {
+  assert.deepEqual(feedColumns("compute").slice(2).map((column) => column.filters), [
+    { tag: "国产算力" },
+    { tag: "驱动适配" },
+    { tag: "模型适配" },
+    { tag: "评测/基准" },
+    { tag: "算力价格" },
+    { category: "industry" },
+  ]);
+});
+
 test("medical columns select professional tags without narrowing the content category", () => {
   assert.deepEqual(feedColumns("medical").slice(2).map((column) => column.filters), [
     { tag: "临床研究" },

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
-import { stopBoss } from "@aihot/backend/jobs/queue";
+import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { collectXShard, scheduleDueSources } from "@aihot/backend/sources/collect";
 import { planXShards, shardQuery } from "@aihot/backend/sources/x";
 
@@ -167,7 +167,24 @@ test("a failed search moves no watermark and lets a longer provider Retry-After 
   }
 });
 
-test("due accounts are scheduled by shard, not one by one", async () => {
+test("an enqueue failure rolls back only that account and all shard runs finish", async (t) => {
+  const from = String(WATERMARK - 4n);
+  await sql`UPDATE sources SET cursor = ${sql.json({ lastTweetId: from, initializedAt: new Date().toISOString() })} WHERE id IN ${sql(IDS)}`;
+  await sql`DELETE FROM articles WHERE source_id IN ${sql(IDS)}`;
+  t.mock.method(await getBoss(), "send", async () => { throw new Error("member enqueue failed"); }, { times: 1 });
+  const result = await collectXShard(`editorial:isolation-${T}`, IDS);
+  assert.deepEqual([result.status, result.found, result.created], ["failed", 4, 1]);
+  const runs = await sql`SELECT DISTINCT ON (r.source_id) r.status, r.finished_at IS NOT NULL AS finished,
+    s.cursor->>'lastTweetId' AS watermark, (SELECT count(*)::int FROM articles a WHERE a.source_id = s.id) AS articles
+    FROM fetch_runs r JOIN sources s ON r.source_id = s.id WHERE s.id IN ${sql(IDS)} ORDER BY r.source_id, r.id DESC`;
+  assert.deepEqual(runs.map(r => [r.status, r.finished, r.watermark, r.articles]), [
+    ["failed", true, from, 0], ["ok", true, String(BASE + 104n), 1], ["ok", true, String(BASE + 104n), 0],
+  ]);
+});
+
+test("due source claims commit in the same transaction as their ordinary or shard job", async () => {
+  const plain = `scheduled-rss-${T}`;
+  await sql`INSERT INTO sources (id,name,kind,next_fetch_at) VALUES (${plain},'Scheduled fixture','rss','-infinity')`;
   await sql`UPDATE sources SET next_fetch_at = now() - interval '1 minute' WHERE id = ${IDS[1]!}`;
   await scheduleDueSources(1000);
   const jobs = await sql<{ name: string; data: { sourceId?: string; sourceIds?: string[] } }[]>`
@@ -176,4 +193,7 @@ test("due accounts are scheduled by shard, not one by one", async () => {
   const shard = jobs.find((j) => j.name === "sources.fetch-x");
   assert.ok(shard, "the shard with the due account is enqueued");
   assert.ok(IDS.every((id) => jobs.some((j) => j.data.sourceIds?.includes(id))), "all its accounts are read together");
+  const claimed = await sql`SELECT s.id, EXISTS (SELECT FROM pgboss.job j WHERE j.xmin = s.xmin AND
+    (j.data->>'sourceId' = s.id OR j.data->'sourceIds' ? s.id)) AS same_commit FROM sources s WHERE s.id IN ${sql([plain, IDS[1]!])}`;
+  assert.deepEqual(claimed.map(r => r.same_commit), [true, true]);
 });

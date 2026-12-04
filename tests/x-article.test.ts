@@ -2,7 +2,7 @@
 // marks it for extraction, extraction fetches the article by the post's own id and stores it as a new
 // revision, and the judging steps read the article. A post whose article cannot be fetched is flagged
 // to the model instead of passing for a complete body. Reading the post again is no new revision.
-import { stub, tag } from "./setup.ts";
+import { gate, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
@@ -29,13 +29,16 @@ const post = (id: string, articleNo: string): SdTweet => ({
 });
 
 const articleCalls: string[] = [];
-const socialdata = await stub((_hit, req) => {
+const delayedId = String(BASE + 3n);
+const started = gate(), release = gate();
+const socialdata = await stub(async (_hit, req) => {
   const u = new URL(req.url, "http://stub");
   const article = /^\/twitter\/article\/(\d+)$/.exec(u.pathname)?.[1];
   if (article) {
     articleCalls.push(article);
     // Looked up by the post's id; the post without one answers with the post alone.
-    return article === WITH_ARTICLE
+    if (article === delayedId) { started.open(); await release.promise; }
+    return article === WITH_ARTICLE || article === delayedId
       ? { id_str: article, article: { title: "To Seek a Newer World", content_state: { blocks: [
           { type: "unstyled", text: "World Labs is joining AMD." }, { type: "atomic", text: " " }, { type: "header-two", text: "Why" }, { type: "blockquote", text: "Come, my friends" },
         ] } } }
@@ -86,6 +89,21 @@ test("a post that links an X Article waits for extraction, which brings the arti
   const again = await upsertMaterial({ ...tweetToCandidate(post(WITH_ARTICLE, "777")), sourceId: SOURCE, via: "fetch" });
   assert.equal(again.revised, false);
   assert.equal((await sql<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${id}`)[0]!.revision, 2);
+});
+
+test("a late X Article cannot append text after the pending body was settled", async () => {
+  const material = { ...tweetToCandidate(post(delayedId, "999")), sourceId: SOURCE, via: "fetch" as const };
+  const { articleId } = await upsertMaterial(material);
+  const pending = extractArticleBody(articleId);
+  try {
+    await started.promise;
+    // Another extraction can settle pending -> unconfirmed without changing revision.
+    await sql`UPDATE articles SET body_status = 'unconfirmed' WHERE id = ${articleId}`;
+  } finally { release.open(); }
+  assert.equal(await pending, "stale");
+  assert.equal(await extractArticleBody(articleId), "skipped");
+  const [row] = await sql`SELECT body_status, body_text, revision, x_article FROM articles WHERE id = ${articleId}`;
+  assert.deepEqual({ ...row }, { body_status: "unconfirmed", body_text: material.bodyText, revision: 1, x_article: null });
 });
 
 test("an article that cannot be fetched is flagged to the model, not passed off as a complete body", async () => {

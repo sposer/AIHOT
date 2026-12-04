@@ -94,6 +94,46 @@ test("site reading sends one language while exports retain both, including after
   assert.equal((await get(`/api/site/items/${id}/original`)).status, 404);
 });
 
+test("a public editorial X page exports its summary but not unlicensed post, quote or translations", async () => {
+  const source = `${SOURCE}-x`;
+  await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, site_fulltext)
+            VALUES (${source}, 'Test X', 'x_search', 'T1', 'editorial', false)`;
+  const tweet = `${Date.now()}`;
+  const quote = `${tweet}1`;
+  const text = `Original post ${T}`;
+  const quoted = `Quoted post ${T}`;
+  const zh = `全文译文 ${T}`;
+  const quotedZh = `引用译文 ${T}`;
+  const summary = `独立摘要 ${T}`;
+  const { articleId: id } = await upsertMaterial({ sourceId: source, url: `https://x.com/test/status/${tweet}`, title: text,
+    via: "fetch", bodyText: text, bodyStatus: "ok", xPost: { tweetId: tweet, handle: "test", authorName: "Test", text,
+      quoted: { handle: "other", authorName: "Other", text: quoted, url: `https://x.com/other/status/${quote}` } } });
+  await sql`INSERT INTO analyses (article_id, input_revision, origin, title_zh, summary_zh) VALUES (${id}, 1, 'rule', '编辑标题', ${summary})`;
+  await sql`INSERT INTO translations (article_id, revision, body_text, origin) VALUES (${id}, 1, ${zh}, 'source')`;
+  await sql`INSERT INTO quote_translations (tweet_id, text_hash, text_zh) VALUES (${quote}, 'test', ${quotedZh})`;
+  await publishArticle(id);
+  const [pub] = await sql`SELECT visibility, body_mode FROM publications WHERE article_id = ${id}`;
+  assert.deepEqual([pub!.visibility, pub!.body_mode], ["public", "summary"]);
+  const page = JSON.parse((await get(`/api/site/items/${id}`)).body);
+  assert.deepEqual([page.body, page.x, page.markdownAvailable], [null, null, true]);
+  for (const url of [`/api/site/items/${id}`, `/api/site/items/${id}/original`, `/items/${id}/markdown`]) {
+    const res = await get(url);
+    assert.equal(res.status, 200);
+    assert.ok(res.body.includes(summary));
+    for (const privateText of [text, quoted, zh, quotedZh]) assert.ok(!res.body.includes(privateText), url);
+  }
+  await sql`UPDATE analyses SET summary_zh = NULL WHERE article_id = ${id}`;
+  await publishArticle(id);
+  assert.equal(JSON.parse((await get(`/api/site/items/${id}`)).body).markdownAvailable, false);
+  assert.equal((await get(`/items/${id}/markdown`)).status, 404, "the raw post alone cannot make an export available");
+
+  await sql`UPDATE sources SET site_fulltext = true WHERE id = ${source}`;
+  await publishArticle(id);
+  const md = await get(`/items/${id}/markdown`);
+  assert.equal(md.status, 200);
+  for (const allowed of [text, quoted, zh, quotedZh]) assert.ok(md.body.includes(allowed));
+});
+
 test("revoking a source's licence takes its articles off every exit", async () => {
   const id = await article();
   await publishArticle(id, released());

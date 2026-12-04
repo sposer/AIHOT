@@ -5,13 +5,21 @@
 import { config, credential } from "../config.ts";
 import { sql } from "../db.ts";
 import { sha256 } from "../lib/ids.ts";
-import { paidRequest, ProviderRejectedError } from "./receipts.ts";
+import { paidRequest, ProviderRejectedError, rejectReceivedResponse } from "./receipts.ts";
 
 const own = !!credential("models", "EMBEDDING_API_KEY");
 export const EMBEDDING_MODEL = process.env.EMBEDDING_MODEL || (own ? "text-embedding-3-small" : "text-embedding-v4");
 /** Requested dimensions, when the provider takes the parameter (0 leaves it to the model). */
 export const EMBEDDING_DIMS = Number(process.env.EMBEDDING_DIMS ?? (own ? 0 : 1024));
+if (!Number.isSafeInteger(EMBEDDING_DIMS) || EMBEDDING_DIMS < 0) throw new Error("EMBEDDING_DIMS must be a non-negative integer");
+const modelDefaults: Record<string, number> = { "text-embedding-3-small": 1536, "text-embedding-3-large": 3072, "text-embedding-ada-002": 1536, "text-embedding-v4": 1024 };
+const expectedDims = EMBEDDING_DIMS || modelDefaults[EMBEDDING_MODEL] || 0;
 const SERVICE = own ? "embedding" : "dashscope";
+
+/** The table key includes the model, but real[] does not enforce its shape. Re-embed incompatible rows. */
+export const storedVectorShape = sql`array_ndims(vector) = 1 AND ${expectedDims ? sql`cardinality(vector) = ${expectedDims}` : sql`cardinality(vector) > 0`}`;
+const vectorSpace = `${EMBEDDING_MODEL}\0${expectedDims}\0`;
+export const embeddingCacheKey = (id: string) => vectorSpace + id;
 
 // Recall reads fresh fact/story titles on every call, so the full text hash also invalidates this
 // cache when either title changes. Keep enough entries for the 4,000-fact recall window, not the
@@ -21,8 +29,9 @@ const FACT_CACHE_TTL_MS = 5 * 60_000;
 const factVectors = new Map<string, { textHash: string; vector: number[]; expiresAt: number }>();
 
 function cacheFact(id: string, textHash: string, vector: number[]) {
-  factVectors.delete(id);
-  factVectors.set(id, { textHash, vector, expiresAt: Date.now() + FACT_CACHE_TTL_MS });
+  const key = embeddingCacheKey(id);
+  factVectors.delete(key);
+  factVectors.set(key, { textHash, vector, expiresAt: Date.now() + FACT_CACHE_TTL_MS });
   if (factVectors.size > FACT_CACHE_LIMIT) factVectors.delete(factVectors.keys().next().value!);
 }
 
@@ -51,8 +60,15 @@ async function embedBatch(texts: string[], subject: string): Promise<number[][]>
       return { response: json, usage: json.usage ?? null, cost: null };
     },
   );
-  const data = (receipt.response as { data: Array<{ embedding: number[]; index: number }> }).data;
-  return [...data].sort((a, b) => a.index - b.index).map((d) => d.embedding);
+  const data = (receipt.response as { data?: Array<{ embedding: number[]; index: number }> } | null)?.data;
+  const sorted = Array.isArray(data) ? [...data].sort((a, b) => a?.index - b?.index) : [];
+  const dims = expectedDims || sorted[0]?.embedding?.length;
+  if (!dims || sorted.length !== texts.length || sorted.some((d, i) => d?.index !== i || !Array.isArray(d.embedding) || d.embedding.length !== dims || !d.embedding.every(Number.isFinite))) {
+    const message = `Invalid embedding batch for ${EMBEDDING_MODEL}: expected ${texts.length} indexed vectors with ${dims || "consistent nonzero"} dimensions`;
+    await rejectReceivedResponse(receipt.receiptId, message);
+    throw new Error(message);
+  }
+  return sorted.map((d) => d.embedding);
 }
 
 /** Returns stored embeddings, computing and storing the missing ones. */
@@ -62,20 +78,20 @@ export async function ensureEmbeddings(kind: "fact" | "article" | "story", items
   const hashes = new Map(items.map((item) => [item.id, sha256(item.text)]));
   const now = Date.now();
   const uncached = items.filter((item) => {
-    const hit = kind === "fact" ? factVectors.get(item.id) : undefined;
+    if (kind !== "fact") return true;
+    const key = embeddingCacheKey(item.id);
+    const hit = factVectors.get(key);
     if (!hit) return true;
-    if (hit.textHash !== hashes.get(item.id) || hit.expiresAt <= now) {
-      factVectors.delete(item.id);
-      return true;
-    }
+    factVectors.delete(key);
+    if (hit.textHash !== hashes.get(item.id) || hit.expiresAt <= now) return true;
     // Refresh recency, but not expiry: repeated access must not conceal a stored-vector repair.
-    factVectors.delete(item.id);
-    factVectors.set(item.id, hit);
+    factVectors.set(key, hit);
     out.set(item.id, hit.vector);
     return false;
   });
   const rows = uncached.length ? await sql<{ ref_id: string; text_hash: string; vector: number[] }[]>`
-    SELECT ref_id, text_hash, vector FROM embeddings WHERE kind = ${kind} AND model = ${EMBEDDING_MODEL} AND ref_id IN ${sql(uncached.map((i) => i.id))}` : [];
+    SELECT ref_id, text_hash, vector FROM embeddings WHERE kind = ${kind} AND model = ${EMBEDDING_MODEL} AND ${storedVectorShape}
+      AND ref_id = ANY(${uncached.map((i) => i.id)}::text[])` : [];
   const have = new Map(rows.map((r) => [r.ref_id, r]));
   const missing = uncached.filter((i) => {
     const h = have.get(i.id);
@@ -102,7 +118,9 @@ export async function ensureEmbeddings(kind: "fact" | "article" | "story", items
   return out;
 }
 
-export function cosine(a: number[], b: number[]): number {
+/** Incompatible vectors have no similarity score (not even a shared-prefix score). */
+export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number | null {
+  if (a.length === 0 || a.length !== b.length) return null;
   let dot = 0, na = 0, nb = 0;
   for (let i = 0; i < a.length; i++) {
     dot += a[i]! * b[i]!;

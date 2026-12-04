@@ -4,6 +4,7 @@
 import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync } from "node:fs";
+import { readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -38,6 +39,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
 after(async () => {
   globalThis.fetch = realFetch;
   await closeDb();
+  await rm(config.dataDir, { recursive: true, force: true });
 });
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d4948445200000001000000010806000000", "hex");
@@ -94,6 +96,36 @@ test("a screenshot that cannot be uploaded for a day is dropped, and the text st
   assert.deepEqual({ ...(await state(id)) }, { forwarded: true, forward_error: null, screenshot_key: "gone:upload" });
   assert.ok(!existsSync(file), "no copy of the screenshot is kept");
   assert.ok(JSON.stringify(sentFor(id)?.content).includes("截图未能上传"), "the chat is told the screenshot is missing");
+});
+
+test("an insert failure removes only the new submission's screenshot", async () => {
+  const { file } = await submit();
+  const dir = path.dirname(file);
+  const filesBefore = (await readdir(dir)).sort();
+  const data = Buffer.concat([PNG, Buffer.from(`${T}-${n}`)]); // identical to the file still awaiting forwarding
+  await assert.rejects(submitFeedback({ content: "invalid for PostgreSQL\u0000", screenshot: { mime: "image/png", data },
+    ip: "203.0.113.210", userAgent: "test" }), (error: NodeJS.ErrnoException) => error.code === "22021");
+  assert.deepEqual((await readdir(dir)).sort(), filesBefore);
+  assert.ok(existsSync(file));
+});
+
+test("the sweep drops expired screenshots and old orphans with forwarding disabled, retaining recent feedback", async () => {
+  const old = await submit();
+  const recent = await submit();
+  await olderBy(old.id, "8 days");
+  const orphan = path.join(path.dirname(old.file), "orphan.png");
+  await writeFile(orphan, PNG);
+  const then = new Date(Date.now() - 8 * 86400_000);
+  await utimes(orphan, then, then);
+  delete process.env.FEISHU_INTERNAL_ENABLED;
+  try {
+    assert.deepEqual(await forwardPendingFeedback(), { sent: 0, failed: 0 });
+    assert.ok(!existsSync(old.file) && !existsSync(orphan));
+    assert.equal((await state(old.id)).screenshot_key, "gone:expired");
+    assert.equal((await state(old.id)).forwarded, false);
+    assert.ok(existsSync(recent.file));
+    assert.equal((await state(recent.id)).screenshot_key, `local:${path.basename(recent.file)}`);
+  } finally { process.env.FEISHU_INTERNAL_ENABLED = "true"; }
 });
 
 test("imported feedback that was never forwarded is not sent now", async () => {

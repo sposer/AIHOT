@@ -78,32 +78,37 @@ export async function runsOverview() {
  * failed, so the next attempt calls again; an article that stopped on it goes straight back to
  * processing (one action, not two). Only an unknown receipt is released, once.
  */
-async function release(id: number, error: string, actor: string, note: string, billed: boolean | null) {
-  const [before] = await sql<{ subject: string | null; purpose: string }[]>`
-    UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now() WHERE id = ${id} AND status = 'unknown' RETURNING subject, purpose`;
-  if (!before) return null;
-  await sql`UPDATE receipt_attempts SET status = 'failed', error = ${error} WHERE receipt_id = ${id} AND status = 'unknown'`;
-  // decision: recover by article subject; not list analysis purposes because every stage shares
-  // this workflow identity, while purpose identifies only the individual paid request.
-  const article = /^article:([^@]+)@/.exec(before.subject ?? "")?.[1];
-  let requeued = false;
-  if (article) {
-    const [a] = await sql`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
-                          WHERE id = ${article} AND processing_state = 'failed' RETURNING id`;
-    if (a) requeued = !!(await queueProcessing(article, { step: "analyze" }));
-  }
-  await audit(actor, "receipt.release", `receipt:${id}`, note, { status: "unknown" }, { status: "failed", billed, requeued });
-  return { id, status: "failed", subject: before.subject, purpose: before.purpose, requeued };
+async function release(id: number, attempt: number, error: string, actor: string, note: string, billed: boolean | null) {
+  const result = await sql.begin(async (tx) => {
+    const [before] = await tx<{ subject: string | null; purpose: string }[]>`
+      UPDATE receipts SET status = 'failed', error = ${error}, updated_at = now()
+      WHERE id = ${id} AND status = 'unknown' AND attempts = ${attempt} RETURNING subject, purpose`;
+    if (!before) return null;
+    await tx`UPDATE receipt_attempts SET status = 'failed', error = ${error}
+             WHERE receipt_id = ${id} AND attempt = ${attempt} AND status = 'unknown'`;
+    // decision: recover by article subject; not list analysis purposes because every stage shares
+    // this workflow identity, while purpose identifies only the individual paid request.
+    const article = /^article:([^@]+)@(\d+)$/.exec(before.subject ?? "");
+    let requeued = false;
+    if (article) {
+      const [a] = await tx`UPDATE articles SET processing_state = 'new', processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
+                           WHERE id = ${article[1]} AND revision = ${Number(article[2])} AND processing_state = 'failed' RETURNING id`;
+      if (a) requeued = !!(await queueProcessing(article[1], { step: "analyze", db: tx }));
+    }
+    return { id, status: "failed", subject: before.subject, purpose: before.purpose, requeued };
+  });
+  if (result) await audit(actor, "receipt.release", `receipt:${id}`, note, { status: "unknown" }, { status: "failed", billed, requeued: result.requeued });
+  return result;
 }
 
 /** Admin, after checking the provider's console: records whether it was billed and releases it. */
 export async function releaseReceipt(id: number, input: { billed: boolean; note: string }, actor: string) {
   if (!input.note?.trim()) throw new Error("note is required");
-  const [row] = await sql<{ status: string }[]>`SELECT status FROM receipts WHERE id = ${id}`;
+  const [row] = await sql<{ status: string; attempts: number }[]>`SELECT status, attempts FROM receipts WHERE id = ${id}`;
   if (!row) return null;
   if (row.status !== "unknown") throw new Conflict("只有结果未知的回执需要人工核对");
   const error = `人工核对：${input.billed ? "供应商已计费但结果未取回" : "供应商未计费"}。${input.note}`;
-  return release(id, error, actor, input.note, input.billed);
+  return release(id, row.attempts, error, actor, input.note, input.billed);
 }
 
 const AUTO_RELEASE_AFTER_MS = 30 * 60_000;
@@ -115,15 +120,15 @@ const AUTO_RELEASE_NOTE = "自动放行：结果未知超过 30 分钟，未核�
  * way once and unknown again stays for the admin (the daily ops digest lists it).
  */
 export async function autoReleaseUnknownReceipts(now = Date.now()) {
-  const rows = await sql<{ id: number }[]>`
-    SELECT r.id FROM receipts r
+  const rows = await sql<{ id: number; attempts: number }[]>`
+    SELECT r.id, r.attempts FROM receipts r
     WHERE r.status = 'unknown' AND r.updated_at < ${new Date(now - AUTO_RELEASE_AFTER_MS)}
       AND NOT EXISTS (SELECT 1 FROM receipt_attempts a WHERE a.receipt_id = r.id AND a.error LIKE ${AUTO_RELEASE_NOTE + "%"})
     ORDER BY r.id LIMIT 200`;
   let released = 0;
   let requeued = 0;
   for (const r of rows) {
-    const done = await release(r.id, AUTO_RELEASE_NOTE, "ops.recover", "结果未知，自动放行一次", null);
+    const done = await release(r.id, r.attempts, AUTO_RELEASE_NOTE, "ops.recover", "结果未知，自动放行一次", null);
     if (done) released += 1;
     if (done?.requeued) requeued += 1;
   }

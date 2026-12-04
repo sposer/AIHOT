@@ -3,14 +3,16 @@
 // understanding and the rest by the title/summary prompts, a structure step gives the category, subjects
 // and fact. Material with only a feed summary has its page fetched first. The steps run on the models
 // AIHOT assigns them (set through the environment here); every prompt in the pack renders.
-import { Reply, stub, tag } from "./setup.ts";
+import { gate, Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle, runAnalysis, normalizeAnalysis, loadAnalyzeInput, tierThreshold } from "@aihot/backend/editorial/analyze";
-import { queueProcessing } from "@aihot/backend/jobs/content";
+import { processArticle, queueProcessing, registerContentJobs } from "@aihot/backend/jobs/content";
+import { config } from "@aihot/backend/config";
+import type { PgBoss } from "pg-boss";
 import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { compactAnswerFirstSummary, enforceIdentity, parseTranslateOutput, PREFILTER_SYSTEM } from "@aihot/backend/editorial/writing";
 import { promptText } from "@aihot/backend/editorial/prompts";
@@ -130,6 +132,75 @@ test("a near-selected item is written like a selected one; below the floor it is
   assert.equal(summarize.body.messages.length, 1, "the title/summary prompt is one user message");
   assert.equal(summarize.body.response_format, undefined, "answered in its own text format");
   assert.deepEqual((await row(lowId)).tags, ["模型发布", "推理", "Anthropic"], "structure tags");
+});
+
+test("disabling model calls defers a queued editorial article without consuming its last retry", async () => {
+  const id = await article("paused");
+  await sql`UPDATE articles SET processing_attempts = 8, processing_queued_at = now() WHERE id = ${id}`;
+  const enabled = config.modelCallsEnabled;
+  const hits = provider.hits();
+  try {
+    config.modelCallsEnabled = false;
+    assert.equal((await processArticle(id)).state, "waiting");
+    const [a] = await sql`SELECT processing_state, processing_attempts, processing_queued_at, processing_retry_at > now() AS deferred FROM articles WHERE id = ${id}`;
+    assert.deepEqual({ ...a }, { processing_state: "new", processing_attempts: 8, processing_queued_at: null, deferred: true });
+    assert.equal(provider.hits(), hits);
+    assert.equal((await sql`SELECT 1 FROM receipts WHERE subject = ${`article:${id}@1`}`).length, 0);
+  } finally { config.modelCallsEnabled = enabled; }
+});
+
+// Drive the registered job to include its completion bookkeeping, without starting a worker for
+// other tests' queued articles. Hold the provider answer until the newer revision owns the row.
+for (const rejected of [false, true]) test(`a late ${rejected ? "refusal" : "judgement"} leaves the newer revision's state and retries intact`, async () => {
+  const id = await article(`late-${rejected}`);
+  const asked = gate();
+  const answer = gate();
+  const late = await stub(async () => {
+    asked.open(); await answer.promise;
+    return rejected ? new Reply(403, { error: "refused" }) : { choices: [{ message: { content: '{"label":"BLOCK"}' } }] };
+  });
+  const prev = process.env.DASHSCOPE_BASE_URL;
+  let handle!: (jobs: Array<{ data: { articleId: string } }>) => Promise<{ state: string }>;
+  try {
+    process.env.DASHSCOPE_BASE_URL = `${late.url}/v1`;
+    await registerContentJobs({ work: (_name: string, _opts: unknown, fn: typeof handle) => { handle = fn; } } as unknown as PgBoss);
+    const running = handle([{ data: { articleId: id } }]);
+    await Promise.race([asked.promise, running.then(() => assert.fail("job ended before the prefilter call"))]);
+    const [expected] = await sql`UPDATE articles SET revision = revision + 1, processing_state = 'new', processing_attempts = 3,
+      processing_error = 'new revision', processing_retry_at = now() + interval '1 hour', processing_queued_at = now()
+      WHERE id = ${id} RETURNING processing_state, processing_attempts, processing_error, processing_retry_at, processing_queued_at`;
+    answer.open();
+    assert.equal((await running).state, "stale");
+    const [current] = await sql`SELECT processing_state, processing_attempts, processing_error, processing_retry_at, processing_queued_at FROM articles WHERE id = ${id}`;
+    assert.deepEqual(current, expected);
+    assert.equal((await sql`SELECT 1 FROM publications WHERE article_id = ${id}`).length, 0);
+  } finally {
+    answer.open();
+    process.env.DASHSCOPE_BASE_URL = prev;
+    await late.close();
+  }
+});
+
+test("a lost receipt from the previous input cannot mark a revised article failed", async (t) => {
+  const id = await article("lost-receipt");
+  const lose = t.mock.method(globalThis, "fetch", async () => { throw new Error("lost answer"); });
+  try { await assert.rejects(analyzeArticle(id), /lost answer/); }
+  finally { lose.mock.restore(); }
+  let retry!: ReturnType<typeof processArticle>;
+  await sql.begin(async tx => {
+    const locked = await tx`UPDATE receipts SET updated_at = now() WHERE subject = ${`article:${id}@1`} AND status = 'unknown'`;
+    assert.equal(locked.count, 1);
+    retry = processArticle(id);
+    const deadline = Date.now() + 5000;
+    while (!(await tx`SELECT 1 FROM pg_locks WHERE NOT granted AND transactionid = pg_current_xact_id()::xid`).length) {
+      if (Date.now() > deadline) assert.fail("retry did not reach the old receipt");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    await tx`UPDATE articles SET revision = revision + 1, processing_error = 'new input' WHERE id = ${id}`;
+  });
+  assert.equal((await retry).state, "stale");
+  const [a] = await sql`SELECT processing_state, processing_error FROM articles WHERE id = ${id}`;
+  assert.deepEqual({ ...a }, { processing_state: "new", processing_error: "new input" });
 });
 
 test("the prefilter's BLOCK stops everything; UNKNOWN goes on like PASS", async () => {

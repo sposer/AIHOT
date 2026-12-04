@@ -110,6 +110,7 @@ async function findIcon(kind: string, articleUrls: string[], config: Record<stri
 
 /** Sites and 公众号 without an icon: a batch per run, looking again after RETRY_DAYS (公众号: MP_RETRY_DAYS). */
 async function findMissingIcons(): Promise<{ checked: number; found: number }> {
+  if (process.env.COLLECT_ENABLED === "false") return { checked: 0, found: 0 };
   const due = await sql<{ id: string; kind: string; config: Record<string, unknown>; urls: string[] | null }[]>`
     SELECT s.id, s.kind, s.config, a.urls
     FROM sources s

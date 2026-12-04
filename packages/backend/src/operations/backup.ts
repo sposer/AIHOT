@@ -4,7 +4,8 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { config, credential } from "../config.ts";
@@ -74,49 +75,72 @@ async function upload(s: Store, key: string, file: string, sha: string, size: nu
   if (!res.ok) throw new Error(`backup upload ${key}: HTTP ${res.status} ${(await res.text()).slice(0, 300)}`);
 }
 
-export async function runBackup(now = new Date()) {
+type ArchiveCommand = (command: string, args: string[], options?: { maxBuffer: number }) => Promise<unknown>;
+
+async function rotateLocal(dir: string) {
+  const names = await readdir(dir);
+  const dumps = names.filter(n => /^aihot-\d{12}(?:-db)?\.dump$/.test(n)).sort().reverse();
+  const packs = names.filter(n => /^aihot-files-\d{12}\.tar\.gz$/.test(n)).sort().reverse();
+  // Consecutive file-archive failures can produce several newer standalone dumps. Keep the
+  // newest matching dump + archive recoverable as well as the newest standalone dump.
+  const pair = packs.map(n => n.replace("aihot-files-", "aihot-").replace(".tar.gz", ".dump")).find(n => dumps.includes(n));
+  const keep = (list: string[], pinned?: string) => new Set((pinned ? [pinned, ...list.filter(n => n !== pinned)] : list).slice(0, KEEP_LOCAL));
+  const keepDumps = keep(dumps, pair);
+  const keepPacks = keep(packs, pair?.replace("aihot-", "aihot-files-").replace(".dump", ".tar.gz"));
+  for (const n of [...dumps, ...packs]) if (!keepDumps.has(n) && !keepPacks.has(n)) await rm(path.join(dir, n), { force: true });
+}
+
+export async function runBackup(now = new Date(), command: ArchiveCommand = run) {
   const s = store();
   const dir = path.join(config.dataDir, "backups");
   await mkdir(dir, { recursive: true });
   const stamp = now.toISOString().slice(0, 16).replace(/[-:T]/g, "");
-  const dump = path.join(dir, `aihot-${stamp}.dump`);
-  await run("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--file", dump, config.databaseUrl], { maxBuffer: 16 * 1024 * 1024 });
-  // Verify before shipping: the archive must list cleanly.
-  await run("pg_restore", ["--list", dump], { maxBuffer: 64 * 1024 * 1024 });
+  const stage = await mkdtemp(path.join(dir, ".partial-"));
+  const stagedDump = path.join(stage, "db.dump");
+  const stagedFiles = path.join(stage, "files.tar.gz");
   const files = path.join(dir, `aihot-files-${stamp}.tar.gz`);
-  // An empty archive only when there is nothing to keep. A failure to read or pack existing files is
-  // tried once more and otherwise reported: the database dump still ships, but the run fails.
-  const kept: string[] = [];
-  // Feedback screenshots waiting to be forwarded are not kept: the privacy notice keeps only Feishu image keys.
-  for (const d of ["uploads"]) if (await stat(path.join(config.dataDir, d)).then((i) => i.isDirectory(), () => false)) kept.push(d);
   let filesError: string | null = null;
-  if (!kept.length) await run("tar", ["-czf", files, "-T", "/dev/null"]);
-  else {
-    const pack = () => run("tar", ["-czf", files, "-C", config.dataDir, ...kept]);
-    await pack().catch(() => pack()).catch((error: unknown) => {
+  let dump: string;
+  try {
+    await command("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--file", stagedDump, config.databaseUrl], { maxBuffer: 16 * 1024 * 1024 });
+    await command("pg_restore", ["--list", stagedDump], { maxBuffer: 64 * 1024 * 1024 });
+    // Only uploads belong in the archive (not feedback screenshots). A missing uploads directory
+    // makes an empty archive; unreadable data is an error, not a successful empty backup.
+    const pack = async () => {
+      const uploads = await stat(path.join(config.dataDir, "uploads"), { throwIfNoEntry: false });
+      await command("tar", ["-czf", stagedFiles, ...(uploads ? ["-C", config.dataDir, "uploads"] : ["-T", devNull])]);
+      await command("tar", ["-tzf", stagedFiles], { maxBuffer: 64 * 1024 * 1024 });
+    };
+    try {
+      await pack().catch(() => pack());
+      await rename(stagedFiles, files);
+    } catch (error) {
       filesError = String(error instanceof Error ? error.message : error).slice(0, 300);
-    });
+    }
+    // A database-only retry in the same minute must not replace the dump of a complete pair.
+    dump = path.join(dir, `aihot-${stamp}${filesError ? "-db" : ""}.dump`);
+    await rename(stagedDump, dump);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
   }
   const out: Array<{ key: string; bytes: number; sha256: string }> = [];
   const bj = new Date(now.getTime() + 8 * 3600_000);
   const prefixes = ["daily"];
   if (bj.getUTCDay() === 0) prefixes.push("weekly");
   if (bj.getUTCDate() === 1) prefixes.push("monthly");
-  for (const file of filesError ? [dump] : [dump, files]) {
-    const size = (await stat(file)).size;
-    const sha = await fileSha256(file);
-    for (const p of prefixes) {
-      // One prefix per retention class (daily/, weekly/, monthly/): a store's lifecycle rules can expire
-      // each on its own schedule.
-      const key = `${p}/${path.basename(file)}`;
-      if (s) await upload(s, key, file, sha, size);
-      out.push({ key: s ? key : `local-only:${path.basename(file)}`, bytes: size, sha256: sha });
+  try {
+    for (const file of filesError ? [dump] : [dump, files]) {
+      const size = (await stat(file)).size;
+      const sha = await fileSha256(file);
+      for (const p of prefixes) {
+        // Each retention class has its own store lifecycle.
+        const key = `${p}/${path.basename(file)}`;
+        if (s) await upload(s, key, file, sha, size);
+        out.push({ key: s ? key : `local-only:${path.basename(file)}`, bytes: size, sha256: sha });
+      }
     }
-  }
-  // Local copies: keep the newest few of each kind.
-  for (const kind of ["aihot-2", "aihot-files-"]) {
-    const list = (await readdir(dir)).filter((f) => f.startsWith(kind)).sort().reverse();
-    for (const f of list.slice(KEEP_LOCAL)) await rm(path.join(dir, f), { force: true });
+  } finally {
+    await rotateLocal(dir); // A store outage must not allow unbounded growth of verified local copies.
   }
   const summary = { at: now.toISOString(), uploaded: !!s && !filesError, objects: out, ...(filesError ? { filesError } : {}) };
   await sql`INSERT INTO settings (key, value, updated_by) VALUES ('backup.last', ${sql.json(summary as never)}, 'backup')

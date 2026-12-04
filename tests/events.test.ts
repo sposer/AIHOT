@@ -11,6 +11,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { detachFromFact } from "@aihot/backend/admin/content";
 import { upsertMaterial } from "@aihot/backend/content/materials";
 import { groupArticle, linkRelatedStories } from "@aihot/backend/events/group";
+import { computeHotRanking } from "@aihot/backend/events/hot";
+import type { HotEntry } from "@aihot/backend/events/hot-read";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle } from "@aihot/backend/publication/publish";
 
@@ -36,6 +38,7 @@ let pairRelation: Rel | null = null;
 /** Answer every candidate of a batch prompt, not only the first. */
 let answerAll = false;
 const provider = await stub(async (_hit, req) => {
+  const batchRelation = relation;
   asked.open();
   await hold.promise;
   const body = JSON.parse(req.body) as { messages: Array<{ content: string }> };
@@ -44,7 +47,7 @@ const provider = await stub(async (_hit, req) => {
   const ids = answerAll ? [...user.matchAll(/【候选 (C\d+)】/g)].map((m) => m[1]!) : ["C1"];
   const answer = pair
     ? { a: "发布", b: "发布", relation: pairRelation ?? relation, difference: "", confidence: 0.95 }
-    : { query: "发布新模型", decisions: ids.map((id) => ({ id, relation, confidence: 0.95, note: "" })) };
+    : { query: "发布新模型", decisions: ids.map((id) => ({ id, relation: batchRelation, confidence: 0.95, note: "" })) };
   return { id: "stub", choices: [{ message: { content: JSON.stringify(answer) } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } };
 });
 process.env.DEEPSEEK_BASE_URL = `${provider.url}/v1`;
@@ -201,6 +204,103 @@ async function storyWithRoot(text: string, suffix: string) {
   await sql`INSERT INTO fact_articles (fact_id, article_id, role) VALUES (${fact!.id}, ${article}, 'report')`;
   return { storyId: Number(story!.id), publicId: String(story!.public_id), factId: Number(fact!.id), articleId: article };
 }
+
+test("hot ranking batches evidence without deduplicating across stories or changing ties and heat", async () => {
+  const [last] = await sql<{ at: Date | null }[]>`SELECT max(observed_at) AS at FROM story_signals`;
+  const at = new Date(Math.max(Date.now(), last!.at?.getTime() ?? 0) + 3 * 86400_000);
+  const dayAgo = new Date(at.getTime() - 86400_000);
+  const [a, b, c] = await Promise.all(["heat-a", "heat-b", "surge"].map((s) => storyWithRoot(scenarioText(), s)));
+  const stories = [a!.storyId, b!.storyId, c!.storyId];
+  let rankingId: number | undefined;
+  const previousDebug = sql.options.debug;
+  try {
+    await sql`UPDATE sources SET last_ok_at = ${at} WHERE id = ${SOURCE}`;
+    await sql`UPDATE stories SET first_report_at = ${dayAgo}, latest_at = ${at} WHERE id = ANY(${stories}::bigint[])`;
+    await sql`UPDATE stories SET latest_at = ${dayAgo} WHERE id = ${b!.storyId}`;
+    await sql`UPDATE stories SET first_report_at = ${at} WHERE id = ${c!.storyId}`;
+    await sql`INSERT INTO fact_articles (fact_id, article_id) VALUES (${b!.factId}, ${a!.articleId})`;
+    await sql`UPDATE publications SET first_party = true WHERE article_id = ${a!.articleId}`;
+    for (const id of stories) {
+      await sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at) VALUES
+        (${id}, ${a!.articleId}, 'wire', ${SOURCE}, 'editorial', ${id === c!.storyId ? at : dayAgo}),
+        (${id}, ${b!.articleId}, 'comment', ${SOURCE}, 'signal', ${at})`;
+    }
+    await sql`INSERT INTO story_signals (story_id, article_id, participant_key, source_id, kind, observed_at)
+      VALUES (${c!.storyId}, ${c!.articleId}, 'third', ${SOURCE}, 'editorial', ${at})`;
+    let detailReads = 0;
+    sql.options.debug = (_connection, text) => { if (/SELECT DISTINCT ON/i.test(text)) detailReads++; };
+    rankingId = (await computeHotRanking(at)).id;
+    const [ranking] = await sql<{ entries: HotEntry[] }[]>`SELECT entries FROM hot_rankings WHERE id = ${rankingId}`;
+    assert.equal(detailReads, 2);
+    assert.deepEqual(ranking!.entries.map((e) => [e.rank, e.storyId, e.heat, e.trend, e.trendPct, e.badges, e.reportCount, e.representativeItemId, e.participants.map((p) => p.kind)]), [
+      [1, c!.storyId, 30, "new", null, ["surge", "new"], 1, c!.articleId, ["editorial", "editorial", "signal"]],
+      [2, a!.storyId, 15, "up", 154.2, ["rising"], 1, a!.articleId, ["editorial", "signal"]],
+      [3, b!.storyId, 15, "up", 154.2, ["rising"], 2, a!.articleId, ["editorial", "signal"]],
+    ]);
+  } finally {
+    sql.options.debug = previousDebug;
+    if (rankingId) await sql`DELETE FROM hot_rankings WHERE id = ${rankingId}`;
+    await sql`DELETE FROM facts WHERE story_id = ANY(${stories}::bigint[])`;
+    await sql`DELETE FROM stories WHERE id = ANY(${stories}::bigint[])`;
+    await sql`UPDATE sources SET last_ok_at = NULL WHERE id = ${SOURCE}`;
+  }
+});
+
+test("two first reports reaching the creation transaction together found only one fact and story", async () => {
+  const text = scenarioText();
+  const ids = await Promise.all([report("peer-a", `${text}甲`, text), report("peer-b", `${text}乙`, text)]);
+  hold.open();
+  const start = gate();
+  const results = Promise.all(ids.map(async (id) => { await start.promise; return groupArticle(id); }));
+  const barrier = sql.begin(async (tx) => {
+    // Let both workers read the empty candidate set, but hold the first fact insert. A lock
+    // without a recheck, or a recheck without serialization, would let both create their root.
+    await tx`LOCK TABLE facts IN SHARE MODE`;
+    start.open();
+    for (let i = 0; i < 500; i++) {
+      const [blocked] = await tx<{ n: number }[]>`
+        WITH waiting AS (SELECT DISTINCT pid, pg_blocking_pids(pid) AS blockers FROM pg_locks WHERE NOT granted)
+        SELECT count(*) AS n FROM waiting WHERE pg_backend_pid() = ANY(blockers)
+           OR blockers && ARRAY(SELECT pid FROM waiting WHERE pg_backend_pid() = ANY(blockers))`;
+      if (blocked!.n >= 2) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.fail("both workers did not reach their commit transactions");
+  });
+  const [, [a, b]] = await Promise.all([barrier, results]);
+  assert.deepEqual([a!.verdict, b!.verdict].sort(), ["new-story", "same-fact"]);
+  assert.deepEqual([a!.factId, a!.storyId], [b!.factId, b!.storyId]);
+});
+
+test("an overlapping worker rechecks a new root committed while it was judging a different fact", async () => {
+  const text = scenarioText();
+  // Only the longer report initially recalls this decoy. The two reports agree on the remainder.
+  await storyWithRoot(text.slice(0, 12) + scenarioText(), "decoy");
+  const slow = await report("overlap-slow", text, text);
+  const short = text.slice(12);
+  const fast = await report("overlap-fast", short, short);
+  await sql`INSERT INTO regroup_pending (article_id) VALUES (${fast})`;
+  asked = gate();
+  hold = gate();
+  relation = "UNRELATED";
+  const deciding = groupArticle(slow);
+  try {
+    await Promise.race([asked.promise, deciding.then(() => assert.fail("the first worker did not judge the decoy"))]);
+    // This must commit while the other provider call is held, and be immediately visible to recall.
+    const root = await groupArticle(fast);
+    assert.equal(root.verdict, "new-story");
+    relation = "SAME_OCCURRENCE";
+    hold.open();
+    const joined = await deciding;
+    assert.deepEqual([joined.verdict, joined.factId, joined.storyId], ["same-fact", root.factId, root.storyId]);
+    const facts = await sql`SELECT DISTINCT fact_id FROM fact_articles WHERE article_id IN (${slow}, ${fast})`;
+    assert.equal(facts.length, 1);
+  } finally {
+    relation = "SAME_OCCURRENCE";
+    hold.open();
+    await deciding;
+  }
+});
 
 test("a story's root is the fact reported first, not the one with the lowest number", async () => {
   hold = gate();

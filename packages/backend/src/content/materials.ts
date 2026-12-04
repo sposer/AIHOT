@@ -31,6 +31,8 @@ export interface MaterialInput {
   url: string;
   title: string;
   identityKey?: string;
+  /** Opaque, source-local RSS guid / Atom or JSON Feed id; never replaces URL as global identity. */
+  feedEntryId?: string;
   author?: string | null;
   language?: string | null;
   publishedAt?: Date | null;
@@ -130,13 +132,25 @@ export async function upsertMaterial(m: MaterialInput, db: Db = sql): Promise<Ma
 }
 
 async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
-  const identityKey = identityKeyFor(m);
+  let identityKey = identityKeyFor(m);
+  if (m.feedEntryId) {
+    // The schema makes the URL unique, but not the feed's local ID. Serialize simultaneous first
+    // sightings of the same entry under different URLs before resolving either identity.
+    await db`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["feed-entry", m.sourceId, m.feedEntryId])}, 0))`;
+    const [match] = await db<{ key: string | null }[]>`SELECT coalesce(
+      (SELECT identity_key FROM articles WHERE identity_key = ${identityKey}),
+      (SELECT identity_key FROM articles WHERE source_id = ${m.sourceId} AND coalesce(raw->>'guid', raw->>'id') = ${m.feedEntryId}
+       ORDER BY discovered_at, id LIMIT 1)
+    ) AS key`;
+    identityKey = match!.key ?? identityKey;
+  }
   const discoveredAt = m.discoveredAt ?? new Date();
-  const title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
+  let title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
 
   const t = decideTimeline(m.publishedAt, discoveredAt, m.backfill);
   const newId = m.id ?? newArticleId();
   const hash = contentHash({ title, bodyText: m.bodyText, excerpt: m.excerpt });
+  const raw = m.raw ?? (m.feedEntryId ? { guid: m.feedEntryId } : null);
   const [inserted] = await db<{ id: string }[]>`
     INSERT INTO articles (id, source_id, identity_key, url, title, author, language, published_at, published_at_claim,
       discovered_at, source_updated_at, timeline_at, backfill, backfill_reason, revision, content_hash, excerpt,
@@ -145,7 +159,7 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       ${t.publishedAt}, ${m.publishedAt ?? null}, ${discoveredAt}, ${m.sourceUpdatedAt ?? null}, ${t.timelineAt},
       ${t.backfill}, ${t.backfillReason}, 1, ${hash}, ${m.excerpt ?? null}, ${m.bodyText ?? null}, ${m.bodyHtml ?? null},
       ${m.bodyStatus ?? (m.bodyText ? "ok" : "pending")}, ${db.json((m.media ?? []) as never)},
-      ${m.xPost ? db.json(m.xPost as never) : null}, ${m.raw === undefined ? null : db.json(m.raw as never)})
+      ${m.xPost ? db.json(m.xPost as never) : null}, ${raw === null ? null : db.json(raw as never)})
     ON CONFLICT (identity_key) DO NOTHING RETURNING id`;
   if (inserted) {
     await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
@@ -155,8 +169,9 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
     return { articleId: newId, created: true, revised: false, backfill: t.backfill };
   }
 
-  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null }[]>`
-    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
+  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null; feed_id: string | null }[]>`
+    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, coalesce(raw->>'guid', raw->>'id') AS feed_id
+    FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
   await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
            VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
   const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
@@ -164,6 +179,13 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
   // discovery only: its title and summary are its own rendering, and taking them made the article flip
   // between the two sources' versions on every fetch. Only the article's own source revises it.
   if (existing!.source_id !== m.sourceId) return unchanged;
+  // A URL may predate its first feed ID (import or initially missing metadata).
+  if (m.feedEntryId && existing!.feed_id !== m.feedEntryId) {
+    await db`UPDATE articles SET raw = coalesce(nullif(raw, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('guid', ${m.feedEntryId}::text) WHERE id = ${existing!.id}`;
+  }
+  // Title-less feeds may list only a URL. X posts, in contrast, use their literal first line as
+  // part of a version (including the original link-only version before X Article extraction).
+  if (!m.xPost && /^https?:\/\/\S+$/i.test(title)) title = existing!.title;
   // What the row will hold after this report: a listing without body keeps the stored (extracted) body.
   const bodyText = m.bodyText ?? existing!.body_text;
   const excerpt = m.excerpt ?? existing!.excerpt;

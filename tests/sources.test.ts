@@ -40,6 +40,14 @@ const pages: Record<string, (cdn: string) => string> = {
   "/abstract.xml": () => `<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Research</title><item><title>Clinical study</title><link>https://example.org/study</link><content:encoded><![CDATA[<p>${ABSTRACT}</p>]]></content:encoded></item></channel></rss>`,
   "/abstract.rdf": () => `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:content="http://purl.org/rss/1.0/modules/content/"><item><title>Clinical study</title><link>https://example.org/study</link><content:encoded><![CDATA[<p>${ABSTRACT}</p>]]></content:encoded></item></rdf:RDF>`,
   "/abstract.atom": () => `<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Clinical study</title><link href="https://example.org/study"/><content type="html"><![CDATA[<p>${ABSTRACT}</p>]]></content></entry></feed>`,
+  "/nested/mixed.xml": () => `<rss><channel><item><title>Broken</title><link>http://[</link></item>
+    <item><title>Relative</title><link>posts/valid</link><guid isPermaLink="false">0001</guid><enclosure type="image/png"/></item></channel></rss>`,
+  "/nested/mixed.atom": () => `<feed><entry><title>Broken</title><link href="http://["/></entry>
+    <entry><title>Relative</title><link href="posts/valid"/><id>0001</id><content type="html"><![CDATA[<img src="image.jpg">]]></content></entry></feed>`,
+  "/nested/feed.json": () => JSON.stringify({ version: "https://jsonfeed.org/version/1.1", items: [
+    null, { id: "opaque", url: "mailto:invalid@example.org" },
+    { id: "0001", url: "posts/valid", title: "Relative", content_text: ABSTRACT, tags: ["research"], authors: [{ name: "Writer" }], date_published: "2026-10-01T10:00:00Z" },
+  ] }),
   // A list API that gives calendar days as yyyymmdd.
   "/days.json": () => JSON.stringify({ data: { list: [{ seq: 695, ttl: "MCFlow", day: "20260922" }, { seq: 1, ttl: "Bad day", day: "20260230" }] } }),
   // Google Developers Blog: no date in the feed or in meta tags, only in JSON-LD.
@@ -199,6 +207,18 @@ test("feed abstracts await the page, while complete content remains available", 
     const defaultRead = await fetchRss({ id: "test-default", config: { feedUrl: config.feedUrl }, participation_mode: "editorial", cursor: null } as never, { force: true });
     assert.equal(defaultRead.candidates[0]!.bodyStatus, "ok", "omitting the content rule retains the existing encoded-content behavior");
   }
+});
+
+test("mixed RSS, Atom and JSON feeds skip invalid entries and resolve links before extracting content", async () => {
+  const read = async (path: string) => (await fetchRss(source({ feedUrl: `${site}/nested/${path}` }))).candidates;
+  const [rss, atom, json] = await Promise.all([read("mixed.xml"), read("mixed.atom"), read("feed.json")]);
+  for (const candidates of [rss, atom, json]) {
+    assert.deepEqual(candidates.map((c) => [c.url, c.title, c.feedEntryId]), [[`${site}/nested/posts/valid`, "Relative", "0001"]]);
+  }
+  assert.deepEqual(rss[0]!.media, [], "an image enclosure without a URL is not media");
+  assert.deepEqual(atom[0]!.media, [{ kind: "image", url: `${site}/nested/posts/image.jpg` }]);
+  assert.deepEqual([json[0]!.bodyText, json[0]!.author, json[0]!.categories, json[0]!.publishedAt?.toISOString()],
+    [ABSTRACT, "Writer", ["research"], "2026-10-01T10:00:00.000Z"]);
 });
 
 test("hidden page parts are dropped whole, and a news page's closing blocks are trimmed", () => {

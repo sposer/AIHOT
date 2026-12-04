@@ -1,10 +1,11 @@
 // Source icons: which icon a home page's declarations yield first, and favicon.ico files read into
 // something the image proxy can resize (PNG entries as they are, 32-bit bitmaps as RGBA).
-import "./setup.ts";
+import { tag } from "./setup.ts";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import sharp from "sharp";
-import { iconCandidates } from "@aihot/backend/sources/icons";
+import { iconCandidates, refreshSourceIcons } from "@aihot/backend/sources/icons";
+import { closeDb, sql } from "@aihot/backend/db";
 import { decodeIco } from "@aihot/backend/media/images";
 
 test("touch icons and large icons come before small ones and favicon.ico", () => {
@@ -23,6 +24,23 @@ test("touch icons and large icons come before small ones and favicon.ico", () =>
   ]);
   assert.deepEqual(iconCandidates("<html></html>", "https://example.org/"), ["https://example.org/favicon.ico"]);
 });
+
+test("collection pause leaves due site icons unchecked", async () => {
+  const id = `test-icon-pause-${tag()}`;
+  const before = process.env.COLLECT_ENABLED;
+  process.env.COLLECT_ENABLED = "false";
+  try {
+    await sql`INSERT INTO sources (id,name,kind) VALUES (${id},'Paused icon','rss')`;
+    const result = await refreshSourceIcons();
+    assert.deepEqual([result.checked, result.found], [0, 0]);
+    assert.equal((await sql`SELECT icon_checked_at FROM sources WHERE id = ${id}`)[0]!.icon_checked_at, null);
+  } finally {
+    if (before === undefined) delete process.env.COLLECT_ENABLED;
+    else process.env.COLLECT_ENABLED = before;
+    await sql`DELETE FROM sources WHERE id = ${id}`;
+  }
+});
+after(closeDb);
 
 function icoWith(entries: Array<{ size: number; data: Buffer }>): Buffer {
   const head = Buffer.alloc(6 + entries.length * 16);

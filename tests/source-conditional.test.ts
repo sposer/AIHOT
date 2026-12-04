@@ -12,6 +12,7 @@ const T = tag();
 let version = 1;
 let broken = false;
 let redirectNew = false;
+let liveEntry = false;
 const modified = 'Mon, 28 Sep 2026 10:00:00 GMT';
 const requests: Array<{ path: string; method?: string; etag?: string; modified?: string }> = [];
 
@@ -26,6 +27,15 @@ const server = http.createServer((req, res) => {
   if (path === '/retry') {
     res.writeHead(429, { 'retry-after': '2' });
     res.end('slow down');
+    return;
+  }
+  if (path === '/long.json') {
+    const etag = liveEntry ? '"long-v2"' : '"long-v1"';
+    if (req.headers['if-none-match'] === etag || req.headers['if-modified-since'] === modified) { res.writeHead(304); res.end(); return; }
+    const ids = Array.from({ length: 72 }, (_, i) => String(i));
+    if (liveEntry) ids.unshift('live');
+    res.writeHead(200, { 'content-type': 'application/feed+json', etag, 'last-modified': modified });
+    res.end(JSON.stringify({ version: 'https://jsonfeed.org/version/1.1', items: ids.map(id => ({ id, url: `/long/${T}/${id}`, title: id })) }));
     return;
   }
   if (path === '/web.html') {
@@ -164,6 +174,26 @@ test('direct Web and GET JSON sources preserve the first-import window and then 
   assert.equal((await cursor(json)).json.etag, '"json-v1"');
   assert.equal((await collectSource(json)).found, 0);
   assert.equal(requests.at(-1)!.etag, '"json-v1"');
+});
+
+test('an oversized listing drains before validation; deferred baseline items stay backfill, new arrivals do not', async () => {
+  const id = `long-${T}`;
+  await source(id, 'rss', { feedUrl: `${base}/long.json`, _aihot: { initialBackfillLimit: 5 } }, false);
+  assert.equal((await collectSource(id)).created, 5);
+  liveEntry = true;
+  const partial = await collectSource(id);
+  assert.equal(partial.found, 73);
+  assert.ok(partial.created > 0 && partial.created <= 60);
+  assert.equal((await cursor(id)).rss, undefined);
+  const drained = await collectSource(id);
+  assert.equal(requests.at(-1)!.etag, undefined);
+  assert.equal(requests.at(-1)!.modified, undefined);
+  assert.ok(drained.created > 0);
+  const [counts] = await sql`SELECT count(*)::int AS total, count(*) FILTER (WHERE backfill)::int AS archived,
+    array_agg(title) FILTER (WHERE NOT backfill) AS live FROM articles WHERE source_id = ${id}`;
+  assert.deepEqual({ ...counts }, { total: 73, archived: 72, live: ['live'] });
+  assert.equal((await collectSource(id)).found, 0);
+  assert.equal(requests.at(-1)!.etag, '"long-v2"');
 });
 
 test('non-GET JSON sources never send or store HTTP validators', async () => {

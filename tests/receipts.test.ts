@@ -1,7 +1,7 @@
 // Paid requests: an answer already received is reused, every request actually sent counts against the
 // budget (retries of one logical request included), a lost answer is bought again at most once, and the
 // valve stops calls before they are sent.
-import { Reply, stub, tag } from "./setup.ts";
+import { gate, Reply, stub, tag } from "./setup.ts";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { z } from "zod";
@@ -9,11 +9,11 @@ import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { chatJson, ModelOutputError } from "@aihot/backend/providers/llm";
 import { embeddingsAvailable } from "@aihot/backend/providers/embeddings";
-import { BudgetExceededError, paidRequest, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
-import { autoReleaseUnknownReceipts } from "@aihot/backend/admin/runs";
+import { BudgetExceededError, markStalePendingReceipts, paidRequest, ReceiptUnknownError } from "@aihot/backend/providers/receipts";
+import { autoReleaseUnknownReceipts, releaseReceipt } from "@aihot/backend/admin/runs";
 import { listBudgets } from "@aihot/backend/admin/settings";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
+import { getBoss, QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { guardedFetch, RequestNotSentError } from "@aihot/backend/lib/http-fetch";
 
 const usage = { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 };
@@ -96,7 +96,65 @@ test("with the valve off nothing is sent", async () => {
   }
 });
 
-test("an unknown article stage resumes processing once, so a lost answer costs at most one repeat", async () => {
+test("a stale sweep rechecks pending status and cutoff after a competing writer commits", async () => {
+  const t = tag();
+  const ids: number[] = [];
+  for (const key of ["saved", "retried", "stale"]) {
+    const [r] = await sql<{ id: number }[]>`INSERT INTO receipts (logical_key, service, purpose, status, attempts, updated_at)
+      VALUES (${`${key}-${t}`}, 'test', 'sweep', 'pending', 2, now() - interval '11 minutes') RETURNING id`;
+    ids.push(r!.id);
+    await sql`INSERT INTO receipt_attempts (receipt_id, attempt, service, status) VALUES (${r!.id}, 1, 'test', 'failed'), (${r!.id}, 2, 'test', 'pending')`;
+  }
+  let sweep: Promise<number> | undefined;
+  try {
+    await sql.begin(async tx => {
+      await tx`UPDATE receipts SET status = 'received', response = '{"saved":true}' WHERE id = ${ids[0]}`;
+      await tx`UPDATE receipt_attempts SET status = 'received' WHERE receipt_id = ${ids[0]} AND attempt = 2`;
+      await tx`UPDATE receipts SET attempts = 3, updated_at = now() WHERE id = ${ids[1]}`;
+      await tx`UPDATE receipt_attempts SET status = 'failed' WHERE receipt_id = ${ids[1]} AND attempt = 2`;
+      await tx`INSERT INTO receipt_attempts (receipt_id, attempt, service, status) VALUES (${ids[1]}, 3, 'test', 'pending')`;
+      sweep = markStalePendingReceipts();
+      // Hold the competing writes until the sweep actually waits for this transaction's row lock.
+      const deadline = Date.now() + 5000;
+      while (!(await tx`SELECT 1 FROM pg_locks WHERE NOT granted AND transactionid = pg_current_xact_id()::xid`).length) {
+        if (Date.now() > deadline) assert.fail("sweep did not reach the locked receipt");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    });
+    assert.equal(await sweep, 1);
+    const receipts = await sql`SELECT status, response FROM receipts WHERE id IN ${sql(ids)} ORDER BY id`;
+    assert.deepEqual(receipts.map(r => [r.status, r.response]), [["received", { saved: true }], ["pending", null], ["unknown", null]]);
+    const attempts = await sql`SELECT status FROM receipt_attempts WHERE receipt_id IN ${sql(ids)} ORDER BY receipt_id, attempt`;
+    assert.deepEqual(attempts.map(r => r.status), ["failed", "received", "failed", "failed", "pending", "failed", "unknown"]);
+  } finally {
+    await sweep;
+    await sql`DELETE FROM receipts WHERE id IN ${sql(ids)}`;
+  }
+});
+
+for (const failed of [false, true]) test(`a released attempt's late ${failed ? "error" : "answer"} cannot displace its replacement's saved response`, async () => {
+  const req = { service: "test", purpose: "late", identity: tag(), subject: tag() };
+  const sent = gate();
+  const finish = gate();
+  const original = paidRequest(req, async () => {
+    sent.open(); await finish.promise;
+    if (failed) throw new Error("late failure");
+    return { response: "old" };
+  });
+  try {
+    await sent.promise;
+    const [r] = await sql<{ id: number }[]>`UPDATE receipts SET updated_at = now() - interval '11 minutes' WHERE subject = ${req.subject} RETURNING id`;
+    await assert.rejects(paidRequest(req, () => assert.fail("must not resend")), ReceiptUnknownError);
+    await releaseReceipt(r!.id, { billed: true, note: "reconciled" }, "test");
+    await paidRequest(req, async () => ({ response: "replacement" }));
+    finish.open();
+    const reused = { receiptId: r!.id, response: "replacement", reused: true };
+    assert.deepEqual(await original, reused);
+    assert.deepEqual(await paidRequest(req, () => assert.fail("unexpected repeat")), reused);
+  } finally { finish.open(); await original; }
+});
+
+test("an unknown article stage resumes processing once, so a lost answer costs at most one repeat", async (t) => {
   const source = `lost-${tag()}`;
   await sql`INSERT INTO sources (id, name, kind, tier, participation_mode, next_fetch_at)
     VALUES (${source}, 'Lost model answer', 'rss', 'T1', 'editorial', '2100-01-01')`;
@@ -125,6 +183,21 @@ test("an unknown article stage resumes processing once, so a lost answer costs a
   assert.equal((await article()).processing_state, "failed");
 
   await age();
+  const blocked = await article();
+  const boss = await getBoss();
+  const send = boss.send.bind(boss);
+  const crash = t.mock.method(boss, "send", async (...args: Parameters<typeof send>) => {
+    await send(...args);
+    throw new Error("interrupted after enqueue");
+  });
+  try {
+    await assert.rejects(autoReleaseUnknownReceipts(), /interrupted after enqueue/);
+    assert.equal(await status(), "unknown");
+    const [attempt] = await sql`SELECT a.status FROM receipt_attempts a JOIN receipts r ON r.id = a.receipt_id WHERE r.subject = ${req.subject}`;
+    assert.equal(attempt!.status, "unknown");
+    assert.deepEqual(await article(), blocked);
+    assert.equal((await jobs()).length, 0, "even the inserted job rolls back");
+  } finally { crash.mock.restore(); }
   assert.deepEqual(await autoReleaseUnknownReceipts(), { released: 1, requeued: 1 });
   assert.equal(await status(), "failed");
   assert.deepEqual({ ...await article() }, { processing_state: "new", processing_attempts: 0,
@@ -143,6 +216,14 @@ test("an unknown article stage resumes processing once, so a lost answer costs a
   assert.equal((await article()).processing_state, "failed");
   await assert.rejects(paidRequest(req, lost), ReceiptUnknownError);
   assert.equal(sent, 2);
+
+  // This old lost request can still be reconciled, but no longer owns the article's failure.
+  await sql`UPDATE articles SET revision = revision + 1 WHERE id = ${articleId}`;
+  const newer = await article();
+  const [receipt] = await sql<{ id: number }[]>`SELECT id FROM receipts WHERE subject = ${req.subject}`;
+  assert.equal((await releaseReceipt(receipt!.id, { billed: true, note: "reconciled" }, "test"))?.requeued, false);
+  assert.deepEqual(await article(), newer);
+  assert.equal((await jobs()).length, 1);
 });
 
 test("a paid request withheld by host cooldown stays retryable and releases its budget reservation", async (t) => {

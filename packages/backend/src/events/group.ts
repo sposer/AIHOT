@@ -13,13 +13,13 @@
 // (regroup_pending) is not evidence for others until it is decided again, so a regroup in discovery
 // order sees what live grouping would have seen. Discussion posts that found no story get another
 // look when a report founds a fact close to them (rematchSignals); history (isHistorical) founds no
-// event. Runs serially (queue concurrency 1).
+// event. Each worker groups serially; across workers new facts commit under one advisory lock.
 import { modelFor } from "../editorial/models.ts";
 import { sql, type Db } from "../db.ts";
 import { newShortId, newUuid, sha256 } from "../lib/ids.ts";
 import { chatJson } from "../providers/llm.ts";
 import { BudgetExceededError, ReceiptBusyError, completeReceipt } from "../providers/receipts.ts";
-import { embeddingsAvailable, ensureEmbeddings } from "../providers/embeddings.ts";
+import { EMBEDDING_MODEL, cosine, embeddingCacheKey, embeddingsAvailable, ensureEmbeddings, storedVectorShape } from "../providers/embeddings.ts";
 import { isHistorical, STALE_ON_DISCOVERY_MS } from "../content/materials.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
 import { publishArticle } from "../publication/publish.ts";
@@ -57,6 +57,7 @@ interface ArticleRow {
   first_party: boolean;
   participation_mode: string;
   regroup_pending: boolean;
+  has_publication: boolean;
   backfill: boolean;
 }
 
@@ -121,17 +122,35 @@ async function reportTexts(ids: string[]): Promise<Map<string, string>> {
   return new Map(rows.map((r) => [r.id, reportText(r.title, r.summary)]));
 }
 
-// Vectors of the recall window stay in the worker process; only new or changed texts are embedded
-// (and stored) again. Grouping is serial, so one process holds the whole window.
-const vectorCache = new Map<string, { hash: string; vector: Float32Array }>();
+// Keep the active recall window in each worker without dropping the entire window at capacity.
+export class RecallVectorCache {
+  private readonly entries = new Map<string, { hash: string; vector: Float32Array }>();
+
+  get(id: string, hash?: string): Float32Array | undefined {
+    const key = embeddingCacheKey(id);
+    const entry = this.entries.get(key);
+    if (!entry || (hash !== undefined && entry.hash !== hash)) return undefined;
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.vector;
+  }
+
+  set(id: string, hash: string, vector: Float32Array) {
+    const key = embeddingCacheKey(id);
+    this.entries.delete(key);
+    this.entries.set(key, { hash, vector });
+    if (this.entries.size > 30_000) this.entries.delete(this.entries.keys().next().value!);
+  }
+}
+const vectorCache = new RecallVectorCache();
 
 async function vectorsFor(items: Array<{ id: string; text: string }>): Promise<Map<string, Float32Array>> {
   const out = new Map<string, Float32Array>();
   const missing: Array<{ id: string; text: string; hash: string }> = [];
   for (const it of items) {
     const hash = sha256(it.text);
-    const cached = vectorCache.get(it.id);
-    if (cached && cached.hash === hash) out.set(it.id, cached.vector);
+    const cached = vectorCache.get(it.id, hash);
+    if (cached) out.set(it.id, cached);
     else missing.push({ ...it, hash });
   }
   if (missing.length) {
@@ -140,11 +159,10 @@ async function vectorsFor(items: Array<{ id: string; text: string }>): Promise<M
       const v = got.get(m.id);
       if (!v) continue;
       const vector = Float32Array.from(v);
-      vectorCache.set(m.id, { hash: m.hash, vector });
+      vectorCache.set(m.id, m.hash, vector);
       out.set(m.id, vector);
     }
   }
-  if (vectorCache.size > 30_000) vectorCache.clear();
   return out;
 }
 
@@ -160,7 +178,8 @@ export async function warmRecallWindow(onProgress?: (done: number, total: number
   const texts = await reportTexts(ids);
   const items = ids.map((id) => ({ id, text: texts.get(id) ?? "" })).filter((x) => x.text);
   const stored = new Set((await sql<{ ref_id: string; text_hash: string }[]>`
-    SELECT ref_id, text_hash FROM embeddings WHERE kind = 'article' AND ref_id = ANY(${items.map((i) => i.id)})`)
+    SELECT ref_id, text_hash FROM embeddings WHERE kind = 'article' AND model = ${EMBEDDING_MODEL} AND ${storedVectorShape}
+      AND ref_id = ANY(${items.map((i) => i.id)}::text[])`)
     .map((r) => `${r.ref_id}:${r.text_hash}`));
   const missing = items.filter((i) => !stored.has(`${i.id}:${sha256(i.text)}`));
   let done = 0;
@@ -181,16 +200,6 @@ export async function warmRecallWindow(onProgress?: (done: number, total: number
     onProgress?.(done, missing.length);
   }
   return { total: items.length, embedded: missing.length };
-}
-
-function cosine32(a: Float32Array, b: Float32Array): number {
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i]! * b[i]!;
-    na += a[i]! * a[i]!;
-    nb += b[i]! * b[i]!;
-  }
-  return na && nb ? dot / Math.sqrt(na * nb) : 0;
 }
 
 /**
@@ -215,16 +224,23 @@ async function recallFacts(queryId: string, queryText: string, minScore: number,
       // Window members already in the cache keep their vector (a later revision of their text is
       // picked up when the cache turns over); only new members and the query are embedded now.
       const ids = [...new Set(pool.map((r) => r.article_id))];
-      const uncached = ids.filter((id) => !vectorCache.has(id));
+      // Keep hits for this pass even if loading misses evicts them from the worker's LRU.
+      const hits = new Map<string, Float32Array>();
+      const uncached: string[] = [];
+      for (const id of ids) {
+        const hit = vectorCache.get(id);
+        if (hit) hits.set(id, hit);
+        else uncached.push(id);
+      }
       const texts = await reportTexts(uncached);
       const fresh = await vectorsFor([{ id: queryId, text: queryText }, ...uncached.map((id) => ({ id, text: texts.get(id) ?? "" })).filter((x) => x.text)]);
       const mine = fresh.get(queryId);
       if (mine) {
         for (const r of pool) {
-          const v = fresh.get(r.article_id) ?? vectorCache.get(r.article_id)?.vector;
+          const v = hits.get(r.article_id) ?? fresh.get(r.article_id);
           if (!v) continue;
-          const s = cosine32(mine, v);
-          if (s >= minScore) consider(r, s);
+          const s = cosine(mine, v);
+          if (s !== null && s >= minScore) consider(r, s);
         }
       }
     }
@@ -347,8 +363,8 @@ async function manualDecision(db: Db, articleId: string): Promise<{ factId: numb
 }
 
 /** The automatic membership a report already has (a revision keeps it). */
-async function currentMembership(articleId: string): Promise<{ factId: number; storyId: number } | null> {
-  const [row] = await sql<{ fact_id: number; story_id: number }[]>`
+async function currentMembership(articleId: string, db: Db = sql): Promise<{ factId: number; storyId: number } | null> {
+  const [row] = await db<{ fact_id: number; story_id: number }[]>`
     SELECT fa.fact_id, f.story_id FROM fact_articles fa JOIN facts f ON f.id = fa.fact_id JOIN stories st ON st.id = f.story_id
     WHERE fa.article_id = ${articleId} AND fa.role IN ('primary', 'report') AND st.merged_into IS NULL
     ORDER BY (fa.role = 'primary') DESC, fa.created_at LIMIT 1`;
@@ -593,63 +609,67 @@ export interface GroupOptions {
 }
 
 export async function groupArticle(articleId: string, opts: GroupOptions = {}): Promise<GroupResult> {
-  const result = await decide(articleId, opts);
-  // Decided under the current rules: the report is evidence for others again. A failed decision
-  // throws before this, so the report keeps waiting and the retry decides it again.
-  await sql`DELETE FROM regroup_pending WHERE article_id = ${articleId}`;
-  return result;
-}
-
-async function decide(articleId: string, opts: GroupOptions): Promise<GroupResult> {
   const [a] = await sql<ArticleRow[]>`
     SELECT a.id, a.title, a.url, a.published_at, a.discovered_at, a.grouped_at, a.body_text, a.x_post, a.backfill,
            s.id AS source_id, s.name AS source_name, s.signal_group_id, s.first_party, s.participation_mode,
-           EXISTS (SELECT 1 FROM regroup_pending rp WHERE rp.article_id = a.id) AS regroup_pending
+           EXISTS (SELECT 1 FROM regroup_pending rp WHERE rp.article_id = a.id) AS regroup_pending,
+           EXISTS (SELECT 1 FROM publications p WHERE p.article_id = a.id) AS has_publication
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (!a) return { verdict: "skipped" };
   const observedAt = a.published_at ?? a.discovered_at;
-  const source = { id: a.source_id, signal_group_id: a.signal_group_id };
+  const finish = async (result: GroupResult) => {
+    await markGrouped(articleId);
+    await publishArticle(articleId);
+    if (a.regroup_pending) await sql`DELETE FROM regroup_pending WHERE article_id = ${articleId}`;
+    return result;
+  };
 
   // Manual decisions win over any model decision: a manual membership, or "keep standalone".
   const manual = await manualDecision(sql, articleId);
-  if (manual) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "manual", factId: manual.factId };
-  }
+  if (manual) return finish({ verdict: "manual", factId: manual.factId });
   const left = opts.force || a.regroup_pending ? await resetAutomatic(articleId) : [];
 
   // History founds no event and adds no heat (isHistorical); a regroup takes it out of any it joined.
-  if (isHistorical(a)) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "historical" };
+  if (isHistorical(a)) return finish({ verdict: "historical" });
+  if (a.participation_mode !== "editorial") {
+    const result = await groupSignal(a, { id: a.source_id, signal_group_id: a.signal_group_id }, observedAt);
+    if (a.regroup_pending) await sql`DELETE FROM regroup_pending WHERE article_id = ${articleId}`;
+    return result;
   }
-
-  if (a.participation_mode !== "editorial") return groupSignal(a, source, observedAt);
 
   const kept = await currentMembership(articleId);
-  if (kept) {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "kept", factId: kept.factId, storyId: kept.storyId };
-  }
+  if (kept) return finish({ verdict: "kept", ...kept });
 
   const [an] = await sql<{ relevance: string | null; title_zh: string | null; summary_zh: string | null; output: Record<string, any> | null }[]>`
     SELECT relevance, title_zh, summary_zh, output FROM analyses WHERE article_id = ${articleId} ORDER BY input_revision DESC, id DESC LIMIT 1`;
   const frame = (an?.output?.fact ?? null) as Record<string, any> | null;
-  if (!an || an.relevance !== "pass") {
-    await markGrouped(articleId);
-    await publishArticle(articleId);
-    return { verdict: "standalone" };
-  }
-  const title = an.title_zh || a.title;
-  const query: ReportView = {
-    title, source: a.source_name, firstParty: a.first_party, at: observedAt, summary: an.summary_zh,
+  if (!an || an.relevance !== "pass") return finish({ verdict: "standalone" });
+  // Usually published by the analysis job. A direct grouping call must also leave a representative
+  // that candidateViews can read the instant the membership commits, not only after republishing it.
+  if (!a.has_publication) await publishArticle(articleId);
+  const query = {
+    title: an.title_zh || a.title, source: a.source_name, firstParty: a.first_party, at: observedAt, summary: an.summary_zh,
     frame: frame ? { subject: frame.subject, action: frame.action, object: frame.object, occurredAt: frame.occurredAt } : null,
   };
-  const newTitle = String(frame?.title || title).slice(0, 60);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await groupReport(a, query, frame, left);
+    if (result) return result;
+  }
+  // Let the grouping job retry rather than create a root from a stale decision under sustained contention.
+  throw new Error("New facts committed during grouping; retry recall");
+}
 
+async function latestFactId(db: Db): Promise<number> {
+  const [row] = await db<{ id: number }[]>`SELECT coalesce(max(id), 0) AS id FROM facts`;
+  return row!.id;
+}
+
+async function groupReport(a: ArticleRow, query: ReportView & { at: Date }, frame: Record<string, any> | null, left: number[]): Promise<GroupResult | null> {
+  const articleId = a.id, observedAt = query.at;
+  const source = { id: a.source_id, signal_group_id: a.signal_group_id };
+  const newTitle = String(frame?.title || query.title).slice(0, 60);
+  const text = reportText(query.title, query.summary);
+  const beforeRecall = await latestFactId(sql);
   const { sameUrl, referenced } = await relatedPosts(a);
   let verdict: GroupResult["verdict"] = "new-story";
   let factId: number | null = null;
@@ -664,7 +684,7 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
     storyId = sameUrl.story_id;
   } else {
     try {
-      cands = await candidateViews(await recallFacts(articleId, reportText(title, an.summary_zh), RECALL_MIN_COSINE, RECALL_TOP_FACTS, referenced));
+      cands = await candidateViews(await recallFacts(articleId, text, RECALL_MIN_COSINE, RECALL_TOP_FACTS, referenced));
       if (cands.length) {
         const judged = await judgeBatch(articleId, query, cands);
         verdicts = judged.verdicts;
@@ -711,15 +731,22 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
   }));
   if (sameUrl) decisionCandidates.push({ id: sameUrl.fact_id, score: 1, relation: "SAME_OCCURRENCE", confidence: 1 });
 
-  // Written under the article's row lock after reading the manual state again: a detach or other
-  // manual decision made while the model was answering wins (detachFromFact takes the same lock).
-  const written = await sql.begin(async (tx) => {
+  // READ COMMITTED gives the watermark query a new snapshot *after* any lock wait.
+  const written = await sql.begin("isolation level read committed", async (tx) => {
+    // All automatic fact ids are allocated under this lock, so max(id) advances in commit order.
+    // decision: recheck a global watermark; not a title lock because different titles can describe
+    // the same occurrence. A changed watermark retries normal recall/judgement after releasing both locks.
+    if (factId === null) await tx`SELECT pg_advisory_xact_lock(hashtext('events.create_fact'))`;
     await tx`SELECT 1 FROM articles WHERE id = ${articleId} FOR UPDATE`;
     const late = await manualDecision(tx, articleId);
-    if (late) {
-      await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
-      return { manual: late, factId: null, storyId: null };
-    }
+    const kept = late ? null : await currentMembership(articleId, tx);
+    if (!late && !kept && factId === null && await latestFactId(tx) !== beforeRecall) return null;
+
+    await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
+    // Commit trust together with the membership: the next worker recalling this id must see its report.
+    if (a.regroup_pending) await tx`DELETE FROM regroup_pending WHERE article_id = ${articleId}`;
+    if (late) return { verdict: "manual" as const, factId: late.factId };
+    if (kept) return { verdict: "kept" as const, ...kept };
     const story = storyId ?? (await createStory(tx, newTitle, observedAt));
     const fact = factId ?? (await createFact(tx, story, newTitle, frame, observedAt));
     const [hasPrimary] = await tx<{ n: number }[]>`SELECT count(*) AS n FROM fact_articles WHERE fact_id = ${fact} AND role = 'primary'`;
@@ -727,13 +754,13 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
     await tx`INSERT INTO fact_articles (fact_id, article_id, role, created_at) VALUES (${fact}, ${articleId}, ${role}, ${observedAt}) ON CONFLICT (fact_id, article_id) DO NOTHING`;
     await recordSignal(tx, story, articleId, source, "editorial", observedAt);
     await recordDecision(tx, articleId, fact, story, verdict, decisionCandidates, receipts[0] ?? null);
-    await tx`UPDATE articles SET grouped_at = coalesce(grouped_at, now()) WHERE id = ${articleId}`;
-    return { manual: null, factId: fact, storyId: story };
+    return { verdict, factId: fact, storyId: story };
   });
+  if (!written) return null;
   for (const id of receipts) await completeReceipt(sql, id);
   await publishArticle(articleId);
-  if (written.manual) return { verdict: "manual", factId: written.manual.factId };
-  const result: GroupResult = { verdict, factId: written.factId!, storyId: written.storyId! };
+  if (written.verdict === "manual" || written.verdict === "kept") return written;
+  const result: GroupResult = { ...written };
 
   // Other stories this report is firmly tied to: one story may have grown two roots. Best effort:
   // the report's own decision is written; a failed comparison is reported in the job's result.
@@ -761,7 +788,7 @@ async function decide(articleId: string, opts: GroupOptions): Promise<GroupResul
   // A new fact may be what discussion posts of the last hours were about before any report came.
   if (verdict === "new-story" || verdict === "new-fact-in-story") {
     try {
-      result.rematched = await rematchSignals(articleId, reportText(title, an.summary_zh));
+      result.rematched = await rematchSignals(articleId, text);
     } catch (error) {
       result.rematchError = String(error).slice(0, 300);
     }
@@ -815,7 +842,8 @@ async function rematchSignals(articleId: string, queryText: string): Promise<num
   let close = 0;
   for (const p of posts) {
     const v = vectors.get(p.id);
-    if (!v || cosine32(mine, v) < SIGNAL_MIN_COSINE) continue;
+    const score = v ? cosine(mine, v) : null;
+    if (score === null || score < SIGNAL_MIN_COSINE) continue;
     // A post still waiting in the queue keeps that job (same key): it will meet the new fact anyway.
     await enqueue(QUEUES.group, { articleId: p.id }, { singletonKey: p.id, priority: -1 });
     close += 1;

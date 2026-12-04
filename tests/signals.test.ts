@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { groupArticle } from "@aihot/backend/events/group";
+import { groupArticle, warmRecallWindow } from "@aihot/backend/events/group";
+import { EMBEDDING_MODEL } from "@aihot/backend/providers/embeddings";
 import { queueProcessing, settleNonEditorial } from "@aihot/backend/jobs/content";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { publishArticle } from "@aihot/backend/publication/publish";
@@ -126,4 +127,21 @@ test("a discussion post that quotes a post not yet collected joins its story whe
 
   const again = await groupArticle(postId);
   assert.deepEqual([again.verdict, again.storyId], ["signal-native", first.storyId]);
+});
+
+test("warm-up repairs the active model's missing and wrong-sized vectors", async () => {
+  const ids = [];
+  for (const suffix of ["model", "dims"]) {
+    const id = await report(`warm-${suffix}`, { title: `${TOPIC} ${suffix}` });
+    ids.push(id);
+    await groupArticle(id);
+  }
+  // Both hashes still match. One vector is only present for another model; the other is the wrong shape.
+  await sql`UPDATE embeddings SET model = ${`retired-${T}`} WHERE kind = 'article' AND ref_id = ${ids[0]!} AND model = ${EMBEDDING_MODEL}`;
+  await sql`UPDATE embeddings SET vector = ARRAY[1,0]::real[] WHERE kind = 'article' AND ref_id = ${ids[1]!} AND model = ${EMBEDDING_MODEL}`;
+  const warm = await warmRecallWindow();
+  assert.ok(warm.embedded >= 2);
+  const vectors = await sql<{ dims: number }[]>`SELECT cardinality(vector) AS dims FROM embeddings WHERE kind = 'article' AND model = ${EMBEDDING_MODEL} AND ref_id = ANY(${ids}::text[])`;
+  assert.deepEqual(vectors.map((v) => v.dims), [1024, 1024]);
+  assert.equal((await warmRecallWindow()).embedded, 0);
 });

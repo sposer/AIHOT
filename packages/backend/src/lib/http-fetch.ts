@@ -292,21 +292,21 @@ export class RequestNotSentError extends Error {
 
 function errorCategory(error: unknown): string {
   if (!(error instanceof Error)) return "Error";
-  return "code" in error && typeof error.code === "string" ? error.code : error.name;
+  if ("code" in error && typeof error.code === "string") return error.code;
+  // Fetch wraps transport failures (including TLS verification) in TypeError: fetch failed.
+  const cause = error.cause;
+  return cause instanceof Error && "code" in cause && typeof cause.code === "string" ? cause.code : error.name;
 }
 
 export function retryAfterSeconds(headers: Headers, now = Date.now()): number | null {
   const value = headers.get("retry-after")?.trim();
-  if (!value || config.outboundRetryAfterMaxSeconds <= 0) return null;
-  let seconds: number | null;
-  if (/^\d+$/.test(value)) {
-    const parsed = Number(value);
-    seconds = Number.isFinite(parsed) ? parsed : null;
-  } else {
-    const at = Date.parse(value);
-    seconds = Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
-  }
-  return seconds === null ? null : Math.min(seconds, config.outboundRetryAfterMaxSeconds);
+  const cap = config.outboundRetryAfterMaxSeconds;
+  if (!value || cap <= 0) return null;
+  if (/^\d+$/.test(value)) return Math.min(Number(value), cap);
+  // HTTP dates start with a weekday. Date.parse alone also accepts malformed deltas like "-1".
+  if (!/^(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*[, ]/i.test(value)) return null;
+  const at = Date.parse(value.includes(",") ? value : `${value} GMT`); // asctime is in UTC too
+  return Number.isFinite(at) ? Math.min(cap, Math.max(0, Math.ceil((at - now) / 1000))) : null;
 }
 
 /** How the collectors introduce themselves: the site's own crawler name and address (industry/site.ts). */
@@ -317,7 +317,8 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   // allowed a nominal 20 s image request to occupy the API for minutes.
   const signal = AbortSignal.timeout(opts.timeoutMs ?? 20_000);
   const route = opts.route ?? "egress";
-  const method = (opts.method ?? "GET").toUpperCase();
+  let method = (opts.method ?? "GET").toUpperCase();
+  let body = opts.body;
   const trace = fetchTraceStorage.getStore();
   const check = (target: string) => withinDeadline(
     assertPublicUrl(target, config.allowPrivateNetworkFetch, proxied(new URL(target), route)), signal,
@@ -327,6 +328,9 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
   let target = input;
   let dispatched = false;
   try {
+    const requestHeaders = new Headers(opts.headers);
+    if (!requestHeaders.has("user-agent")) requestHeaders.set("user-agent", DEFAULT_UA);
+    if (!requestHeaders.has("accept-language")) requestHeaders.set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
     for (let hop = 0; ; hop++) {
       const url = new URL(target);
       const origin = url.origin;
@@ -365,8 +369,8 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         dispatched = true;
         const res = await undiciFetch(url, {
           method,
-          headers: { "user-agent": DEFAULT_UA, "accept-language": "zh-CN,zh;q=0.9,en;q=0.8", ...(opts.headers ?? {}) },
-          body: opts.body,
+          headers: requestHeaders,
+          body,
           redirect: "manual",
           dispatcher,
           signal,
@@ -376,13 +380,26 @@ export async function guardedFetch(input: string, opts: GuardedFetchOptions = {}
         retryAfter = retryAfterSeconds(headers);
         if ((res.status === 429 || res.status === 503) && retryAfter !== null) hostScheduler.cooldown(host, retryAfter);
         const location = res.headers.get("location");
-        if (res.status >= 300 && res.status < 400 && location) {
+        if ([301, 302, 303, 307, 308].includes(res.status) && location) {
           redirect = true;
           // Release the connection even when the next URL is refused or the redirect limit is reached.
           await res.body?.cancel();
-          if (hop >= maxRedirects) throw new Error(`Too many redirects for ${input}`);
-          nextUrl = new URL(location, url).toString();
-          record();
+          if (hop >= maxRedirects) throw new Error(`Too many redirects from ${host}`);
+          const next = new URL(location, url);
+          const readOnly = method === "GET" || method === "HEAD";
+          if (next.origin !== origin) {
+            if (!readOnly && (body !== undefined || res.status === 307 || res.status === 308)) {
+              throw new Error(`Refused cross-origin ${method} redirect from ${origin}`);
+            }
+            for (const name of ["authorization", "cookie", "proxy-authorization"]) requestHeaders.delete(name);
+          }
+          nextUrl = next.href;
+          record(); // trace the method actually dispatched, before preparing the next hop
+          if ((res.status === 303 && !readOnly) || ((res.status === 301 || res.status === 302) && method === "POST")) {
+            method = "GET";
+            body = undefined;
+            for (const name of ["content-type", "content-length", "content-encoding", "content-language", "content-location"]) requestHeaders.delete(name);
+          }
         } else {
           const chunks: Buffer[] = [];
           if (res.body) {

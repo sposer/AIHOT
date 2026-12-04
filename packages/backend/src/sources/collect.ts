@@ -2,7 +2,8 @@
 // A failed fetch never advances the success cursor; the source's health reflects consecutive failures.
 import { ENABLED_DOMAIN_KEYS } from "@aihot/contracts/taxonomy";
 import { config } from "../config.ts";
-import { sql } from "../db.ts";
+import { sql, type Db } from "../db.ts";
+import { shortHash } from "../lib/ids.ts";
 import { identityKeyFor, upsertMaterial } from "../content/materials.ts";
 import { createFetchTrace, summarizeFetchTrace, withFetchTrace, type FetchTrace } from "../lib/http-fetch.ts";
 import { enqueue, QUEUES } from "../jobs/queue.ts";
@@ -109,22 +110,68 @@ const DAY_MS = 86_400_000;
 /** A listing title that is no headline: a label that swallowed its summary, or a call to action. */
 const needsTitle = (title: string) => title.length > 100 || /^(read more|learn more|continue reading|more|阅读全文|阅读更多|查看详情|了解更多)$/i.test(title.trim());
 
-async function store(sourceId: string, candidates: Candidate[], backfill: string | null): Promise<{ created: number; revised: number }> {
+const listingKey = (c: Candidate, sourceId: string) => identityKeyFor({ ...c, sourceId, via: "fetch" });
+const baselineKey = (c: Candidate, sourceId: string) => shortHash(c.feedEntryId ? `feed:${c.feedEntryId}` : listingKey(c, sourceId), 32);
+
+/** Consume a listing in bounded polls. Cursor edits commit only after the selected items are stored. */
+function listingWindow(candidates: Candidate[], source: SourceRow, cursor: Record<string, unknown>, firstImport: boolean): Candidate[] {
+  // A featured card and its list entry represent one eligible item, even across slice boundaries.
+  const seen = new Set<string>();
+  candidates = candidates.filter((c) => {
+    const key = listingKey(c, source.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const baseline = new Set<string>(source.cursor?.baselinePending ?? []);
+  let selected = candidates;
+  if (firstImport) {
+    const limit = Math.min(MAX_ITEMS_PER_RUN, Math.max(0, Number(source.config._aihot?.initialBackfillLimit ?? 30)));
+    const cutoff = Date.now() - Number(source.config._aihot?.initialBackfillMonths ?? 12) * 30 * DAY_MS;
+    selected = candidates.filter((c) => !c.publishedAt || c.publishedAt.getTime() >= cutoff).slice(0, limit);
+    // X's first-page watermark already covers the baseline. Ordinary listings may show it again,
+    // even without dates or in a different order; only these identities are backfill on later polls.
+    if (source.kind !== "x_search" && selected.length < candidates.length) {
+      for (const c of candidates) baseline.add(baselineKey(c, source.id));
+    }
+  } else if (source.kind !== "x_search" && (candidates.length > MAX_ITEMS_PER_RUN || cursor.listingDone)) {
+    // decision: remember consumed versions only while draining an oversized listing; not a numeric
+    // offset because additions, reordering and edits between polls would skip unseen content.
+    const done = new Set<string>(source.cursor?.listingDone ?? []);
+    const retained = new Set<string>();
+    selected = [];
+    let partial = false;
+    for (const c of candidates) {
+      const version = shortHash(JSON.stringify([listingKey(c, source.id), c.feedEntryId, c.title, c.excerpt, c.bodyText]), 32);
+      if (!done.has(version)) {
+        if (selected.length === MAX_ITEMS_PER_RUN) { partial = true; continue; }
+        selected.push(c);
+      }
+      retained.add(version);
+    }
+    if (partial) cursor.listingDone = [...retained];
+    else delete cursor.listingDone;
+  }
+  if (baseline.size) {
+    for (const c of selected) {
+      if (baseline.delete(baselineKey(c, source.id))) c.backfill = "first-import";
+    }
+    if (baseline.size) cursor.baselinePending = [...baseline];
+    else delete cursor.baselinePending;
+  }
+  return selected;
+}
+
+async function store(sourceId: string, candidates: Candidate[], backfill: string | null, db?: Db): Promise<{ created: number; revised: number }> {
   let created = 0;
   let revised = 0;
-  const seen = new Set<string>();
   for (const c of candidates) {
-    const material = { ...c, sourceId, via: "fetch" as const, backfill };
-    // A listing that names one article twice (a featured card and its list entry, a feed repeating an
-    // item) stores its first entry only; the later ones would otherwise revise it on every fetch.
-    const key = identityKeyFor(material);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const res = await upsertMaterial(material);
+    const material = { ...c, sourceId, via: "fetch" as const, backfill: backfill ?? c.backfill };
+    const res = await upsertMaterial(material, db);
     if (res.created) created += 1;
     if (res.revised) revised += 1;
     // Extraction first when the source wants full text and none came with the listing, else analysis.
-    if (res.created || res.revised) await queueProcessing(res.articleId);
+    if (res.created || res.revised) await queueProcessing(res.articleId, { db });
   }
   return { created, revised };
 }
@@ -153,32 +200,16 @@ async function collectLoadedSource(sourceId: string, source: SourceRow, runId: n
     const unsupported = unsupportedConfig(source.kind, source.config);
     if (unsupported.length) throw new FetchError(`unsupported config: ${unsupported.join(", ")}`);
     let candidates: Candidate[];
-    let nextCursor: Record<string, unknown> = { ...(source.cursor ?? {}) };
+    const nextCursor: Record<string, unknown> = { ...(source.cursor ?? {}) };
     let detail: Record<string, unknown> | null = null;
-    if (source.kind === "rss") {
-      const rss = await fetchRss(source, opts);
-      candidates = rss.candidates;
-      // The first import has a smaller backfill cap than later runs: allow the next run to read
-      // the ordinary window before accepting 304s. Persist validators only after store succeeds.
-      if (!firstImport) nextCursor.rss = rss.validator;
-      else delete nextCursor.rss;
-      if (rss.notModified) detail = { notModified: true, httpStatus: 304 };
-    }
-    else if (source.kind === "web_list") {
-      const web = await readWebList(source, opts);
-      candidates = web.candidates;
-      if (!firstImport && web.validator) nextCursor.web = web.validator;
-      else delete nextCursor.web;
-      if (web.notModified) detail = { notModified: true, httpStatus: 304 };
-    }
-    else if (source.kind === "json_list") {
-      const json = await readJsonList(source, opts);
-      candidates = json.candidates;
-      if (!firstImport && json.validator) nextCursor.json = json.validator;
-      else delete nextCursor.json;
-      if (json.notModified) detail = { notModified: true, httpStatus: 304 };
-    }
-    else {
+    const validatorKey = source.kind === "rss" ? "rss" : source.kind === "web_list" ? "web" : source.kind === "json_list" ? "json" : null;
+    if (validatorKey) {
+      const read = await (validatorKey === "rss" ? fetchRss : validatorKey === "web" ? readWebList : readJsonList)(source, opts);
+      candidates = read.candidates;
+      if (read.validator) nextCursor[validatorKey] = read.validator;
+      else delete nextCursor[validatorKey];
+      if (read.notModified) detail = { notModified: true, httpStatus: 304 };
+    } else {
       const x = await fetchXSearch(source);
       candidates = x.candidates;
       if (x.lastId) nextCursor.lastTweetId = x.lastId;
@@ -191,16 +222,8 @@ async function collectLoadedSource(sourceId: string, source: SourceRow, runId: n
     candidates = candidates.filter((c) => allowed(c.url, source)).map((c) => rewriteUrl(c, source)).filter((c) => !noiseFiltered(c, source));
     if (source.config.sortByPublishedAt) candidates.sort((a, b) => (b.publishedAt?.getTime() ?? 0) - (a.publishedAt?.getTime() ?? 0));
 
-    // First import of a new source: bounded, and archived by source time (never "today", never pushed).
-    const backfillLimit = Number(source.config._aihot?.initialBackfillLimit ?? 30);
-    const backfillMonths = Number(source.config._aihot?.initialBackfillMonths ?? 12);
-    if (firstImport) {
-      const cutoff = Date.now() - backfillMonths * 30 * 86400000;
-      candidates = candidates.filter((c) => !c.publishedAt || c.publishedAt.getTime() >= cutoff).slice(0, backfillLimit);
-    } else if (source.kind !== "x_search") {
-      // X keeps every post it read: its watermark already covers them, so a cut here would lose them.
-      candidates = candidates.slice(0, MAX_ITEMS_PER_RUN);
-    }
+    candidates = listingWindow(candidates, source, nextCursor, firstImport);
+    if (validatorKey && (firstImport || nextCursor.listingDone)) delete nextCursor[validatorKey];
 
     // Detail pages only for material we have not seen (bounded per run), and only for what the listing lacks.
     const d = source.config.detail;
@@ -339,17 +362,14 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
       stretches.add(`${b.query} ${b.next}`);
     }
   }
-  let read: XRead;
   const trace = createFetchTrace();
-  try {
-    read = await withFetchTrace(trace, () => readXSearch(shardQuery(members.map((m) => shardHandle(m)!)), { lastId: String(since), backlog, subject: `x-shard:${key}` }));
-  } catch (error) {
+  const failMember = async (m: SourceRow, error: unknown, found: number) => {
     const message = String(error instanceof Error ? error.message : error).slice(0, 1000);
     const budget = error instanceof BudgetExceededError;
     const retryAfterSeconds = failedRetryAfter(error, trace);
     const failureDetail = observedRunDetail({ shard: key, accounts: members.length, ...(retryAfterSeconds === null ? {} : { retryAfterSeconds }) }, trace)!;
-    for (const m of members) {
-      await sql`
+    await sql.begin(async (tx) => {
+      await tx`
         UPDATE sources SET last_fetch_at = now(),
           fail_count = CASE WHEN ${budget} THEN fail_count ELSE fail_count + 1 END,
           last_error = ${message},
@@ -363,8 +383,16 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
           ),
           updated_at = now()
         WHERE id = ${m.id}`;
-      await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), error = ${message}, detail = ${sql.json(failureDetail as never)} WHERE id = ${runs.get(m.id)!}`;
-    }
+      await tx`UPDATE fetch_runs SET status = 'failed', finished_at = now(), found_count = ${found}, error = ${message}, detail = ${tx.json(failureDetail as never)} WHERE id = ${runs.get(m.id)!}`;
+    });
+    return message;
+  };
+  let read: XRead;
+  try {
+    read = await withFetchTrace(trace, () => readXSearch(shardQuery(members.map((m) => shardHandle(m)!)), { lastId: String(since), backlog, subject: `x-shard:${key}` }));
+  } catch (error) {
+    let message = "";
+    for (const m of members) message = await failMember(m, error, 0);
     return { key, status: "failed", accounts: members.length, found: 0, created: 0, error: message };
   }
 
@@ -372,32 +400,47 @@ export async function collectXShard(key: string, sourceIds: string[]): Promise<{
   const detail = observedRunDetail({ shard: key, accounts: members.length, pages: read.pages, truncated: read.truncated, backlog: read.backlog.length, backlogPages: read.backlogPages, dropped: read.dropped }, trace)!;
   let found = 0;
   let created = 0;
+  let failure: string | null = null;
   for (const m of members) {
     const handle = shardHandle(m)!.toLowerCase();
     const mine = read.tweets.filter((t) => t.user.screen_name.toLowerCase() === handle);
-    const stored = await store(m.id, mine.map(tweetToCandidate).map((c) => rewriteUrl(c, m)).filter((c) => !noiseFiltered(c, m)), null);
     found += mine.length;
-    created += stored.created;
-    const own = String(m.cursor!.lastTweetId);
-    const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: read.lastId && BigInt(read.lastId) > BigInt(own) ? read.lastId : own, lastOkAt: new Date().toISOString() };
-    if (read.backlog.length) cursor.xBacklog = read.backlog;
-    else delete cursor.xBacklog;
-    await sql`
-      UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
-        health = 'ok', cursor = ${sql.json(cursor as never)}, interval_minutes = ${minutes}, updated_at = now(),
-        next_fetch_at = now() + GREATEST(
-          make_interval(mins => ${minutes}),
-          make_interval(secs => coalesce(${successfulRetry}::int, 0))
-        )
-      WHERE id = ${m.id}`;
-    await sql`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${mine.length}, new_count = ${stored.created},
-                detail = ${sql.json(detail as never)} WHERE id = ${runs.get(m.id)!}`;
+    try {
+      created += await sql.begin(async (tx) => {
+        const stored = await store(m.id, mine.map(tweetToCandidate).map((c) => rewriteUrl(c, m)).filter((c) => !noiseFiltered(c, m)), null, tx);
+        const own = String(m.cursor!.lastTweetId);
+        const cursor: Record<string, unknown> = { ...m.cursor, lastTweetId: read.lastId && BigInt(read.lastId) > BigInt(own) ? read.lastId : own, lastOkAt: new Date().toISOString() };
+        if (read.backlog.length) cursor.xBacklog = read.backlog;
+        else delete cursor.xBacklog;
+        await tx`
+          UPDATE sources SET last_fetch_at = now(), last_ok_at = now(), fail_count = 0, last_error = NULL,
+            health = 'ok', cursor = ${tx.json(cursor as never)}, interval_minutes = ${minutes}, updated_at = now(),
+            next_fetch_at = now() + GREATEST(make_interval(mins => ${minutes}), make_interval(secs => coalesce(${successfulRetry}::int, 0)))
+          WHERE id = ${m.id}`;
+        await tx`UPDATE fetch_runs SET status = 'ok', finished_at = now(), found_count = ${mine.length}, new_count = ${stored.created},
+                  detail = ${tx.json(detail as never)} WHERE id = ${runs.get(m.id)!}`;
+        return stored.created;
+      });
+    } catch (error) {
+      failure = await failMember(m, error, mine.length);
+    }
   }
-  return { key, status: "ok", accounts: members.length, found, created };
+  return { key, ...(failure !== null ? { status: "failed" as const, error: failure } : { status: "ok" as const }), accounts: members.length, found, created };
 }
 
 /** X accounts read by shard: a plain query and a watermark (the first fetch of an account is its own). */
 const sharded = () => sql`kind = 'x_search' AND config->>'query' ~* ${SHARDABLE_SQL} AND coalesce(config->>'searchType', 'Latest') = 'Latest' AND cursor->>'lastTweetId' IS NOT NULL`;
+
+/** Recheck under the UPDATE's row lock: another scheduler or worker may have finished since selection. */
+async function claimAndEnqueue(ids: string[], name: string, data: object, singletonKey: string): Promise<boolean> {
+  return sql.begin(async (tx) => {
+    const claimed = await tx`UPDATE sources SET next_fetch_at = now() + interval '10 minutes'
+      WHERE id IN ${tx(ids)} AND enabled AND ${collectionCondition()} AND (next_fetch_at IS NULL OR next_fetch_at <= now())`;
+    if (!claimed.count) return false;
+    await enqueue(name, data, { singletonKey }, tx);
+    return true;
+  });
+}
 
 /** Every minute: a shard is read when any of its accounts is due, all of them at once. */
 async function scheduleXShards(): Promise<number> {
@@ -408,9 +451,7 @@ async function scheduleXShards(): Promise<number> {
   let enqueued = 0;
   for (const shard of planXShards(rows)) {
     if (!shard.sourceIds.some((id) => due.has(id))) continue;
-    await enqueue(QUEUES.fetchXShard, { key: shard.key, sourceIds: shard.sourceIds }, { singletonKey: shard.key });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id IN ${sql(shard.sourceIds)}`;
-    enqueued += 1;
+    if (await claimAndEnqueue(shard.sourceIds, QUEUES.fetchXShard, { key: shard.key, sourceIds: shard.sourceIds }, shard.key)) enqueued += 1;
   }
   return enqueued;
 }
@@ -425,12 +466,12 @@ export async function scheduleDueSources(limit = Number(process.env.FETCH_SCHEDU
     WHERE enabled AND ${collectionCondition()} AND kind IN ${sql(kinds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
       ${skipJina ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}
     ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
+  let enqueued = 0;
   for (const r of rows) {
-    await enqueue(QUEUES.fetchSource, { sourceId: r.id }, { singletonKey: r.id });
-    await sql`UPDATE sources SET next_fetch_at = now() + interval '10 minutes' WHERE id = ${r.id}`;
+    if (await claimAndEnqueue([r.id], QUEUES.fetchSource, { sourceId: r.id }, r.id)) enqueued += 1;
   }
   const shards = kinds.includes("x_search") ? await scheduleXShards() : 0;
-  return { enqueued: rows.length, shards };
+  return { enqueued, shards };
 }
 
 /**

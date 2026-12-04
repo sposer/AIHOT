@@ -93,24 +93,31 @@ export async function computeHotRanking(at = new Date()): Promise<{ id: number; 
   const rows = (await heatRows(at, behind)).filter((r) => Number(r.participants) >= MIN_PARTICIPANTS && Number(r.editorial_participants) >= 1);
   rows.sort((a, b) => Number(b.heat) - Number(a.heat) || (b.latest_at?.getTime() ?? 0) - (a.latest_at?.getTime() ?? 0));
 
-  const entries: HotEntry[] = [];
-  for (const r of rows) {
-    // decision: retain all globally qualified candidates; not truncate the snapshot to ten because
-    // a domain's Top 10 can start beyond the overview's Top 10. Public reads filter members before the cap.
-    const reports = await sql<{ id: string; url: string; title: string; source_name: string; first_party: boolean; selected: boolean; score: number | null; at: Date }[]>`
-      SELECT DISTINCT ON (p.article_id) p.article_id AS id, p.url, p.title, s.name AS source_name, p.first_party, p.selected, p.score,
+  // Retain all globally qualified candidates: a domain's Top 10 can start beyond the overview's Top 10.
+  // DISTINCT and its ordering are per story: the same participant (or report) can appear in several.
+  const storyIds = rows.map((r) => r.story_id);
+  const [allReports, allParticipants] = await Promise.all([
+    sql<{ story_id: number; id: string; url: string; source_name: string; first_party: boolean; selected: boolean; score: number | null; at: Date }[]>`
+      SELECT DISTINCT ON (f.story_id, p.article_id) f.story_id, p.article_id AS id, p.url, s.name AS source_name, p.first_party, p.selected, p.score,
              coalesce(p.published_at, p.discovered_at) AS at
       FROM facts f JOIN fact_articles fa ON fa.fact_id = f.id JOIN publications p ON p.article_id = fa.article_id
       JOIN sources s ON s.id = p.source_id
-      WHERE f.story_id = ${r.story_id} AND p.visibility = 'public' AND p.eligible AND (NOT p.selected OR p.visible_after <= ${at})
-      ORDER BY p.article_id`;
-    if (reports.length === 0) continue;
-    const rep = [...reports].sort((x, y) => Number(y.first_party) - Number(x.first_party) || Number(y.selected) - Number(x.selected) || (Number(y.score ?? 0) - Number(x.score ?? 0)))[0]!;
-    const participants = await sql<{ name: string; kind: "editorial" | "signal"; tier: string; at: Date }[]>`
-      SELECT DISTINCT ON (ss.participant_key) s.name, ss.kind, s.tier, ss.observed_at AS at
+      WHERE f.story_id = ANY(${storyIds}::bigint[]) AND p.visibility = 'public' AND p.eligible AND (NOT p.selected OR p.visible_after <= ${at})
+      ORDER BY f.story_id, p.article_id`,
+    sql<{ story_id: number; name: string; kind: "editorial" | "signal"; tier: string; at: Date }[]>`
+      SELECT DISTINCT ON (ss.story_id, ss.participant_key) ss.story_id, s.name, ss.kind, s.tier, ss.observed_at AS at
       FROM story_signals ss JOIN sources s ON s.id = ss.source_id
-      WHERE ss.story_id = ${r.story_id} AND ss.observed_at > ${at}::timestamptz - make_interval(hours => ${WINDOW_HOURS}) AND ss.observed_at <= ${at}
-      ORDER BY ss.participant_key, (ss.kind = 'editorial') DESC, ss.observed_at DESC`;
+      WHERE ss.story_id = ANY(${storyIds}::bigint[]) AND ss.observed_at > ${at}::timestamptz - make_interval(hours => ${WINDOW_HOURS}) AND ss.observed_at <= ${at}
+      ORDER BY ss.story_id, ss.participant_key, (ss.kind = 'editorial') DESC, ss.observed_at DESC`,
+  ]);
+  const reportsByStory = Map.groupBy(allReports, (p) => p.story_id);
+  const participantsByStory = Map.groupBy(allParticipants, (p) => p.story_id);
+  const entries: HotEntry[] = [];
+  for (const r of rows) {
+    const reports = reportsByStory.get(r.story_id);
+    if (!reports?.length) continue;
+    const rep = [...reports].sort((x, y) => Number(y.first_party) - Number(x.first_party) || Number(y.selected) - Number(x.selected) || (Number(y.score ?? 0) - Number(x.score ?? 0)))[0]!;
+    const participants = participantsByStory.get(r.story_id) ?? [];
     // The reporting sources of the window, latest first (signal participants are counted separately).
     const reporting = participants.filter((p) => p.kind === "editorial").sort((x, y) => y.at.getTime() - x.at.getTime());
     const heat = heatIndex(Number(r.heat));

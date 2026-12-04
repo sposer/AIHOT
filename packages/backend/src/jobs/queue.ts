@@ -47,10 +47,18 @@ export async function getBoss(): Promise<PgBoss> {
   starting ??= (async () => {
     const b = new PgBoss({ connectionString: config.databaseUrl, max: 4, schema: "pgboss", application_name: "aihot-jobs" });
     b.on("error", (err) => console.error("[pg-boss]", err));
-    await b.start();
-    boss = b;
-    return b;
-  })();
+    try {
+      await b.start();
+      boss = b;
+      return b;
+    } catch (error) {
+      await b.stop().catch(() => {});
+      throw error;
+    }
+  })().catch((error: unknown) => {
+    starting = null;
+    throw error;
+  });
   return starting;
 }
 

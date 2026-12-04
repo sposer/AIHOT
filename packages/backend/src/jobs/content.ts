@@ -8,7 +8,8 @@ import { sql, type Db } from "../db.ts";
 import { extractArticleBody, pageFetchable } from "../content/extract.ts";
 import { analyzeArticle, AnalysisInterruptedError } from "../editorial/analyze.ts";
 import { isHistorical } from "../content/materials.ts";
-import { publishArticle } from "../publication/publish.ts";
+import { publishArticleTx } from "../publication/publish.ts";
+import { config } from "../config.ts";
 import { BudgetExceededError, ProviderRejectedError, ReceiptBusyError, ReceiptUnknownError } from "../providers/receipts.ts";
 import { ModelOutputError } from "../providers/llm.ts";
 import { ensureQueue, enqueue, QUEUES, shutdownSignal } from "./queue.ts";
@@ -26,6 +27,7 @@ type Step = "extract" | "analyze";
 
 interface Route {
   step: Step;
+  revision: number;
   /** Not an editorial source: no analysis; the post goes straight to event grouping as discussion evidence. */
   signal: boolean;
   historical: boolean;
@@ -38,8 +40,8 @@ interface Route {
  * history adds no heat).
  */
 async function route(articleId: string, db: Db): Promise<Route | null> {
-  const [row] = await db<{ body_status: string; participation_mode: string; kind: string; config: Record<string, unknown>; url: string; bare: boolean; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    SELECT a.body_status, s.participation_mode, s.kind, s.config, a.url, (coalesce(a.body_text, '') = '' AND a.x_post IS NULL) AS bare,
+  const [row] = await db<{ revision: number; body_status: string; participation_mode: string; kind: string; config: Record<string, unknown>; url: string; bare: boolean; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+    SELECT a.revision, a.body_status, s.participation_mode, s.kind, s.config, a.url, (coalesce(a.body_text, '') = '' AND a.x_post IS NULL) AS bare,
            a.backfill, a.published_at, a.discovered_at
     FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (!row) return null;
@@ -49,7 +51,7 @@ async function route(articleId: string, db: Db): Promise<Route | null> {
   const wantsBody = row.config.fetchPublicContent === true || !!row.config.detail || row.kind === "web_list";
   const needsPage = !signal && (wantsBody || (row.bare && pageFetchable(row.url, row.kind)));
   const needsXArticle = row.kind === "x_search" && (!signal || (row.participation_mode === "hot_signal" && !historical));
-  return { step: pending && (needsPage || needsXArticle) ? "extract" : "analyze", signal, historical };
+  return { step: pending && (needsPage || needsXArticle) ? "extract" : "analyze", revision: row.revision, signal, historical };
 }
 
 /**
@@ -70,7 +72,7 @@ export async function queueProcessing(articleId: string, opts: { step?: Step; at
   if (!r) return null;
   const step = opts.step ?? r.step;
   await db`UPDATE articles SET processing_queued_at = now() WHERE id = ${articleId}`;
-  if (step === "extract") return enqueue(QUEUES.extractBody, { articleId }, { singletonKey: articleId, priority: r.historical ? PRIORITY.history : PRIORITY.live }, opts.db);
+  if (step === "extract") return enqueue(QUEUES.extractBody, { articleId, revision: r.revision }, { singletonKey: articleId, priority: r.historical ? PRIORITY.history : PRIORITY.live }, opts.db);
   if (r.signal && !opts.attemptTag) {
     return enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: r.historical ? PRIORITY.history : PRIORITY.liveSignal }, opts.db);
   }
@@ -83,94 +85,98 @@ export async function queueProcessing(articleId: string, opts: { step?: Step; at
  * A post of a non-editorial source: recorded (hot_signal material only feeds heat; isolated material
  * never reaches public surfaces). Returns whether it is discussion evidence to group.
  */
-export async function settleNonEditorial(articleId: string): Promise<{ settled: boolean; group: boolean }> {
-  const [row] = await sql<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
-    FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
-    RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at`;
-  if (!row) return { settled: false, group: false };
-  await publishArticle(articleId);
-  return { settled: true, group: row.participation_mode === "hot_signal" && !isHistorical(row) };
+export async function settleNonEditorial(articleId: string, revision?: number): Promise<{ settled: boolean; group: boolean }> {
+  return sql.begin(async (tx) => {
+    const [row] = await tx<{ participation_mode: string; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+      UPDATE articles a SET processing_state = 'skipped', processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
+      FROM sources s WHERE s.id = a.source_id AND a.id = ${articleId} AND s.participation_mode <> 'editorial'
+        ${revision === undefined ? tx`` : tx`AND a.revision = ${revision}`}
+      RETURNING s.participation_mode, a.backfill, a.published_at, a.discovered_at`;
+    if (!row) return { settled: false, group: false };
+    await publishArticleTx(tx, articleId);
+    return { settled: true, group: row.participation_mode === "hot_signal" && !isHistorical(row) };
+  });
 }
 
 /** attemptTag makes an explicit re-evaluation a new (paid) request; the same tag reuses its receipt. */
 export async function processArticle(articleId: string, opts: { attemptTag?: string } = {}): Promise<{ state: string }> {
-  const [found] = await sql<{ participation_mode: string; processing_state: string; revision: number; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
-    SELECT s.participation_mode, a.processing_state, a.revision, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
-  if (!found) return { state: "missing" };
-  const row = { ...found, historical: isHistorical(found) };
-  if (row.participation_mode !== "editorial") {
-    // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
-    const { group } = await settleNonEditorial(articleId);
-    if (group) await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
-    return { state: "skipped" };
-  }
+  const [row] = await sql<{ participation_mode: string; revision: number; backfill: boolean; published_at: Date | null; discovered_at: Date }[]>`
+    SELECT s.participation_mode, a.revision, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
+  if (!row) return { state: "missing" };
+  const { revision } = row;
   try {
+    if (row.participation_mode !== "editorial") {
+      // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
+      const { settled, group } = await settleNonEditorial(articleId, revision);
+      if (group) await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
+      return { state: settled ? "skipped" : "stale" };
+    }
     const result = await analyzeArticle(articleId, { attemptTag: opts.attemptTag });
     if (!result) return { state: "missing" };
-    // Only a title or a feed summary: the article page first; extraction queues the analysis again.
-    if (result.needsBody || !result.output) {
-      await queueProcessing(articleId, { step: "extract" });
-      return { state: "fetching-body" };
-    }
     if (result.stale) return { state: "stale" }; // the newer revision has its own job
-    await publishArticle(articleId);
-    // History is archived but founds no event (isHistorical).
-    if (result.output.relevance === "pass" && !row.historical) await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: PRIORITY.live });
-    return { state: result.output.relevance };
+    return await sql.begin(async (tx) => {
+      // The material may also have changed *after* analysis committed. The guarded update holds
+      // the revision through publication and enqueue; a stale job leaves all retry fields alone.
+      const current = await tx`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL
+                               WHERE id = ${articleId} AND revision = ${revision}`;
+      if (!current.count) return { state: "stale" };
+      if (result.needsBody || !result.output) {
+        await queueProcessing(articleId, { step: "extract", db: tx });
+        return { state: "fetching-body" };
+      }
+      await publishArticleTx(tx, articleId);
+      if (result.output.relevance === "pass" && !isHistorical(row)) {
+        await enqueue(QUEUES.group, { articleId }, { singletonKey: articleId, priority: PRIORITY.live }, tx);
+      }
+      return { state: result.output.relevance };
+    });
   } catch (error) {
-    if (error instanceof AnalysisInterruptedError || shutdownSignal.signal.aborted) throw error;
-    if (error instanceof ReceiptUnknownError) {
-      // The provider may have billed this request: stop; ops.recover releases it once and requeues the article.
-      await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${error.receiptId} outcome unknown`} WHERE id = ${articleId}`;
-      return { state: "unknown-receipt" };
-    }
-    throw error;
+    return afterFailure(articleId, revision, error);
   }
 }
 
 /** Waits and retries for passing trouble; marks "failed" for refusals and exhausted retries. */
-async function afterFailure(articleId: string, error: unknown): Promise<{ state: string; retryAt?: Date }> {
+async function afterFailure(articleId: string, revision: number, error: unknown): Promise<{ state: string; retryAt?: Date }> {
   // Let pg-boss retry this job after restart, reusing settled receipts. A deploy is not an article
   // failure and must neither consume processing_attempts nor turn an incomplete chain terminal.
   if (error instanceof AnalysisInterruptedError || shutdownSignal.signal.aborted) throw error;
   const message = String(error instanceof Error ? error.message : error).slice(0, 500);
-  if (error instanceof ReceiptBusyError || error instanceof BudgetExceededError) {
-    // Not the article's fault: the same request is in flight, or the budget window is full.
-    const seconds = error instanceof BudgetExceededError ? error.retryAfterSeconds : 60;
-    const retryAt = new Date(Date.now() + seconds * 1000);
-    await sql`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
-    return { state: "waiting", retryAt };
-  }
-  const [a] = await sql<{ processing_attempts: number }[]>`SELECT processing_attempts FROM articles WHERE id = ${articleId}`;
-  const attempts = (a?.processing_attempts ?? 0) + 1;
-  const refused = error instanceof ProviderRejectedError && !error.retryable;
-  const exhausted = attempts > RETRY_MINUTES.length || (error instanceof ModelOutputError && attempts >= MAX_OUTPUT_FAILURES);
-  if (refused || exhausted) {
-    await sql`UPDATE articles SET processing_state = 'failed', processing_error = ${message}, processing_attempts = ${attempts},
-                processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
-    return { state: "failed" };
-  }
-  const retryAt = new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * 60_000);
-  await sql`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_attempts = ${attempts},
-              processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
-  return { state: "retrying", retryAt };
+  return sql.begin(async (tx) => {
+    const [a] = await tx<{ processing_attempts: number }[]>`
+      SELECT processing_attempts FROM articles WHERE id = ${articleId} AND revision = ${revision} FOR UPDATE`;
+    if (!a) return { state: "stale" };
+    if (error instanceof ReceiptUnknownError) {
+      // The provider may have billed this request: ops.recover releases it once and requeues the article.
+      await tx`UPDATE articles SET processing_state = 'failed', processing_error = ${`receipt ${error.receiptId} outcome unknown`} WHERE id = ${articleId}`;
+      return { state: "unknown-receipt" };
+    }
+    if (!config.modelCallsEnabled || error instanceof ReceiptBusyError || error instanceof BudgetExceededError) {
+      // A closed model valve, an in-flight request, and an exhausted budget are pauses, not failed attempts.
+      const seconds = error instanceof BudgetExceededError ? error.retryAfterSeconds : config.modelCallsEnabled ? 60 : 300;
+      const retryAt = new Date(Date.now() + seconds * 1000);
+      await tx`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
+      return { state: "waiting", retryAt };
+    }
+    const attempts = a.processing_attempts + 1;
+    const refused = error instanceof ProviderRejectedError && !error.retryable;
+    const exhausted = attempts > RETRY_MINUTES.length || (error instanceof ModelOutputError && attempts >= MAX_OUTPUT_FAILURES);
+    if (refused || exhausted) {
+      await tx`UPDATE articles SET processing_state = 'failed', processing_error = ${message}, processing_attempts = ${attempts},
+                  processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
+      return { state: "failed" };
+    }
+    const retryAt = new Date(Date.now() + RETRY_MINUTES[attempts - 1]! * 60_000);
+    await tx`UPDATE articles SET processing_state = 'new', processing_error = ${message}, processing_attempts = ${attempts},
+                processing_retry_at = ${retryAt}, processing_queued_at = NULL WHERE id = ${articleId}`;
+    return { state: "retrying", retryAt };
+  });
 }
 
 export async function registerContentJobs(boss: PgBoss, concurrency = Number(process.env.ANALYZE_CONCURRENCY || 6)) {
   await ensureQueue(QUEUES.analyze);
   await boss.work<{ articleId: string; attemptTag?: string }>(QUEUES.analyze, { localConcurrency: concurrency, pollingIntervalSeconds: 2 }, async ([job]) => {
     if (!job) return;
-    const { articleId, attemptTag } = job.data;
-    try {
-      const result = await processArticle(articleId, { attemptTag });
-      if (result.state !== "unknown-receipt") {
-        await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL WHERE id = ${articleId}`;
-      }
-      return result;
-    } catch (error) {
-      return afterFailure(articleId, error);
-    }
+    return processArticle(job.data.articleId, { attemptTag: job.data.attemptTag });
   });
 }
 
@@ -180,21 +186,30 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
  */
 export async function registerExtractionJobs(boss: PgBoss) {
   await ensureQueue(QUEUES.extractBody);
-  await boss.work<{ articleId: string }>(QUEUES.extractBody, { localConcurrency: 4, pollingIntervalSeconds: 2 }, async ([job]) => {
+  await boss.work<{ articleId: string; revision?: number }>(QUEUES.extractBody, { localConcurrency: 4, pollingIntervalSeconds: 2 }, async ([job]) => {
     if (!job) return;
-    const { articleId } = job.data;
+    const { articleId, revision } = job.data;
     try {
-      const state = await extractArticleBody(articleId);
-      await queueProcessing(articleId, { step: "analyze" });
+      const state = await extractArticleBody(articleId, { expectedRevision: revision });
+      if (state === "stale") {
+        await queueProcessing(articleId);
+      } else {
+        await queueProcessing(articleId, { step: "analyze" });
+      }
       return { state };
     } catch (error) {
       const message = String(error instanceof Error ? error.message : error).slice(0, 500);
+      const revGuard = revision === undefined ? sql`` : sql`AND revision = ${revision}`;
       const [a] = await sql<{ processing_attempts: number }[]>`
         UPDATE articles SET processing_attempts = processing_attempts + 1, processing_error = ${`extract: ${message}`},
           processing_queued_at = NULL, processing_retry_at = now() + interval '10 minutes'
-        WHERE id = ${articleId} RETURNING processing_attempts`;
-      if ((a?.processing_attempts ?? MAX_EXTRACT_FAILURES) < MAX_EXTRACT_FAILURES) return { state: "retrying" };
-      await sql`UPDATE articles SET body_status = 'unconfirmed', processing_attempts = 0, processing_retry_at = NULL WHERE id = ${articleId} AND body_status = 'pending'`;
+        WHERE id = ${articleId} AND body_status = 'pending' ${revGuard} RETURNING processing_attempts`;
+      if (!a) return { state: "stale" };
+      if (a.processing_attempts < MAX_EXTRACT_FAILURES) return { state: "retrying" };
+      const exhausted = await sql`
+        UPDATE articles SET body_status = 'unconfirmed', processing_attempts = 0, processing_retry_at = NULL
+        WHERE id = ${articleId} AND body_status = 'pending' ${revGuard}`;
+      if (!exhausted.count) return { state: "stale" };
       await queueProcessing(articleId, { step: "analyze" });
       return { state: "unconfirmed" };
     }

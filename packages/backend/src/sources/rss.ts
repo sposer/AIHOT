@@ -1,7 +1,7 @@
-// RSS 2.0 / Atom / RDF feeds.
+// RSS 2.0 / Atom / RDF / JSON Feed listings.
 import { XMLParser } from "fast-xml-parser";
-import { collapseWhitespace, stripTags } from "../lib/text.ts";
-import { sanitizeBody } from "../content/sanitize.ts";
+import { collapseWhitespace, escapeHtml, stripTags } from "../lib/text.ts";
+import { sanitizeBody, textToHtml } from "../content/sanitize.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
 import { conditionalSourceFetch } from "./conditional.ts";
 import { FetchError, type Candidate, type HttpValidator, type SourceRow } from "./types.ts";
@@ -14,6 +14,7 @@ const parser = new XMLParser({
   processEntities: true,
   htmlEntities: true,
   trimValues: true,
+  parseTagValue: false, // GUIDs and Atom IDs are opaque strings (including leading zeros).
 });
 
 function text(v: unknown): string {
@@ -45,10 +46,16 @@ function parseDate(v: string): Date | null {
 
 function atomLink(links: unknown): string {
   const list = arr(links as Record<string, string> | Array<Record<string, string>>);
-  const alt = list.find((l) => typeof l === "object" && (!l["@rel"] || l["@rel"] === "alternate"));
+  const alt = list.find((l) => l && typeof l === "object" && l["@href"] && (!l["@rel"] || l["@rel"] === "alternate"));
   if (alt && typeof alt === "object") return alt["@href"] ?? "";
   const first = list[0];
   return typeof first === "string" ? first : first?.["@href"] ?? "";
+}
+
+function entryUrl(value: unknown, base?: string): string | null {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const url = URL.parse(value, base);
+  return url && (url.protocol === "http:" || url.protocol === "https:") ? url.href : null;
 }
 
 function imagesFrom(html: string, base: string): Array<{ kind: "image"; url: string }> {
@@ -107,7 +114,7 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
   const url = String(source.config.feedUrl ?? "");
   if (!url) throw new FetchError("feedUrl missing");
   const read = await conditionalSourceFetch(source, "rss", url, {
-    headers: { accept: "application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8" },
+    headers: { accept: "application/rss+xml, application/atom+xml, application/feed+json, application/xml;q=0.9, application/json;q=0.9, */*;q=0.8" },
     timeoutMs: 25_000,
   }, opts.force);
   const res = read.response;
@@ -115,7 +122,8 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
   if (res.status !== 200) throw new FetchError(`HTTP ${res.status}`, res.status, res.retryAfterSeconds);
   let doc: Record<string, any>;
   try {
-    doc = parser.parse(res.text());
+    const listing = res.text().trimStart();
+    doc = listing.startsWith("{") ? JSON.parse(listing) : parser.parse(listing);
   } catch (e) {
     throw new FetchError(`feed parse error: ${String(e).slice(0, 200)}`);
   }
@@ -128,20 +136,49 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
     source.config.preserveUrlFragment === true ? { identityKey: identityKeyForUrl(link, { keepFragment: true }) ?? undefined } : {};
   const out: Candidate[] = [];
 
+  if (typeof doc.version === "string" && doc.version.startsWith("https://jsonfeed.org/version/") && Array.isArray(doc.items)) {
+    for (const item of doc.items) {
+      if (!item || typeof item !== "object") continue;
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      const link = entryUrl(item.url, url) ?? entryUrl(item.external_url, url) ?? entryUrl(id);
+      if (!link) continue; // an opaque feed ID is not an article address
+      const html = typeof item.content_html === "string" ? item.content_html : "";
+      const plain = typeof item.content_text === "string" ? item.content_text : "";
+      const summary = typeof item.summary === "string" ? escapeHtml(item.summary) : "";
+      const content = html || textToHtml(plain);
+      const body = (contentIsBody ? content : "") || (summaryIsBody ? summary : "");
+      const image = entryUrl(item.image, link);
+      out.push({
+        url: link, ...identity(link), feedEntryId: id || undefined,
+        title: collapseWhitespace(text(item.title)) || link,
+        author: text(item.authors?.[0]?.name) || text(item.author?.name) || null,
+        publishedAt: parseDate(text(item.date_published)), sourceUpdatedAt: parseDate(text(item.date_modified)),
+        ...feedText(body ? sanitizeBody(body, link) : null, summary || content, source),
+        media: [...(image ? [{ kind: "image" as const, url: image }] : []), ...imagesFrom(html, link)].slice(0, 6),
+        categories: Array.isArray(item.tags) ? item.tags.filter((v: unknown) => typeof v === "string") : [],
+        raw: { id: id || null },
+      });
+    }
+    return { candidates: out, validator: read.validator, notModified: false };
+  }
+
   const channel = doc.rss?.channel ?? doc["rdf:RDF"];
   if (channel) {
     const items = arr(doc.rss?.channel?.item ?? doc["rdf:RDF"]?.item);
     for (const it of items) {
-      const link = text(it.link) || text(it.guid);
+      if (!it) continue;
+      const guid = text(it.guid);
+      const link = entryUrl(text(it.link), url) ?? entryUrl(guid);
       const title = collapseWhitespace(stripTags(text(it.title)));
       if (!link || !title) continue;
       const contentEncoded = text(it["content:encoded"]);
       const description = text(it.description);
       const bodyHtmlRaw = (contentIsBody ? contentEncoded : "") || (summaryIsBody ? description : "");
       const bodyHtml = bodyHtmlRaw ? sanitizeBody(bodyHtmlRaw, link) : null;
-      const enclosure = arr(it.enclosure as Record<string, string> | Array<Record<string, string>>).find((e) => /^image\//.test(e?.["@type"] ?? ""));
+      const enclosure = arr(it.enclosure as Record<string, string> | Array<Record<string, string>>)
+        .filter((e) => /^image\//.test(e?.["@type"] ?? "")).map((e) => entryUrl(e["@url"], link)).find(Boolean);
       const media = [
-        ...(enclosure ? [{ kind: "image" as const, url: enclosure["@url"]! }] : []),
+        ...(enclosure ? [{ kind: "image" as const, url: enclosure }] : []),
         ...(contentEncoded || bodyHtmlRaw ? imagesFrom(contentEncoded || bodyHtmlRaw, link) : []),
       ];
       out.push({
@@ -153,7 +190,8 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         ...feedText(bodyHtml, description || (!contentIsBody ? contentEncoded : ""), source),
         media: media.slice(0, 6),
         categories: arr(it.category).map((c) => text(c)).filter(Boolean),
-        raw: { guid: text(it.guid) || null },
+        feedEntryId: guid || undefined,
+        raw: { guid: guid || null },
       });
     }
     return { candidates: out, validator: read.validator, notModified: false };
@@ -162,16 +200,18 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
   const feed = doc.feed;
   if (feed) {
     for (const e of arr(feed.entry)) {
-      const link = atomLink(e.link);
+      if (!e) continue;
+      const link = entryUrl(atomLink(e.link), url);
       const title = collapseWhitespace(stripTags(text(e.title)));
       if (!link || !title) continue;
       const content = text(e.content);
       const summary = text(e.summary);
       const bodyHtml = contentIsBody && content ? sanitizeBody(content, link) : null;
-      const entryUrl = new URL(link, url).toString();
+      const id = text(e.id);
       out.push({
-        url: entryUrl,
-        ...identity(entryUrl),
+        url: link,
+        ...identity(link),
+        feedEntryId: id || undefined,
         title,
         author: text(arr(e.author)[0]?.name) || null,
         publishedAt: parseDate(text(e.published) || text(e.updated)),
@@ -179,10 +219,10 @@ export async function fetchRss(source: SourceRow, opts: { force?: boolean } = {}
         ...feedText(bodyHtml, summary || (!contentIsBody ? content : ""), source),
         media: content ? imagesFrom(content, link) : [],
         categories: arr(e.category).map((c: any) => c?.["@term"] ?? text(c)).filter(Boolean),
-        raw: { id: text(e.id) || null },
+        raw: { id: id || null },
       });
     }
     return { candidates: out, validator: read.validator, notModified: false };
   }
-  throw new FetchError("not an RSS/Atom document");
+  throw new FetchError("not an RSS, RDF, Atom or JSON Feed document");
 }

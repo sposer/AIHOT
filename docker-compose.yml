@@ -54,6 +54,7 @@ services:
 
   worker:
     <<: *app
+    stop_grace_period: 210s
     command: ["node", "apps/worker/src/main.ts"]
     depends_on:
       setup:

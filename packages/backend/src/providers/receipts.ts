@@ -78,7 +78,7 @@ interface ReceiptRow {
   id: number;
   status: string;
   response: unknown;
-  created_at: Date;
+  attempts: number;
   updated_at: Date;
 }
 
@@ -114,12 +114,13 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
     // Serialise budget checks per service so concurrent workers cannot overshoot.
     await tx`SELECT pg_advisory_xact_lock(hashtext(${"budget:" + req.service}))`;
     const [existing] = await tx<ReceiptRow[]>`
-      SELECT id, status, response, created_at, updated_at FROM receipts WHERE logical_key = ${logicalKey} FOR UPDATE`;
+      SELECT id, status, response, attempts, updated_at FROM receipts WHERE logical_key = ${logicalKey} FOR UPDATE`;
     if (existing) {
       if (existing.status === "received" || existing.status === "completed") return { kind: "reuse" as const, row: existing };
       if (existing.status === "pending") {
-        if (Date.now() - existing.updated_at.getTime() < PENDING_STALE_MS) return { kind: "busy" as const, row: existing };
-        await markUnknown(tx, existing.id, "placeholder went stale without a recorded result");
+        const cutoff = new Date(Date.now() - PENDING_STALE_MS);
+        if (existing.updated_at >= cutoff) return { kind: "busy" as const, row: existing };
+        await markUnknown(tx, cutoff, existing);
         return { kind: "unknown" as const, row: existing };
       }
       if (existing.status === "unknown") return { kind: "unknown" as const, row: existing };
@@ -128,7 +129,7 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
       const [r] = await tx<{ attempts: number }[]>`
         UPDATE receipts SET status = 'pending', attempts = attempts + 1, error = NULL, updated_at = now() WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req);
-      return { kind: "call" as const, id: existing.id, attemptId };
+      return { kind: "call" as const, id: existing.id, attempt: r!.attempts, attemptId };
     }
     await checkBudget(tx, req.service);
     const [row] = await tx<{ id: number }[]>`
@@ -137,7 +138,7 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
               ${tx.json((req.requestSummary ?? {}) as never)}, 1)
       RETURNING id`;
     const attemptId = await startAttempt(tx, row!.id, 1, req);
-    return { kind: "call" as const, id: row!.id, attemptId };
+    return { kind: "call" as const, id: row!.id, attempt: 1, attemptId };
   });
 
   if (claimed.kind === "reuse") return { receiptId: claimed.row.id, response: claimed.row.response, reused: true };
@@ -146,7 +147,7 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
     throw new ReceiptUnknownError(claimed.row.id, `Receipt ${claimed.row.id} has an unknown outcome; it is released once automatically, then from the admin`);
   }
 
-  const { id: receiptId, attemptId } = claimed;
+  const { id: receiptId, attempt, attemptId } = claimed;
   const started = Date.now();
   let outcome: CallOutcome;
   try {
@@ -159,15 +160,19 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
     const attemptStatus = notSent ? "not_sent" : status;
     // "unknown": the request may have reached the provider (timeout, reset): do not re-send automatically.
     const message = (error instanceof ProviderRejectedError ? error.message : String(error)).slice(0, 2000);
-    await sql.begin(async (tx) => {
-      await tx`UPDATE receipts SET status = ${status}, error = ${message}, updated_at = now() WHERE id = ${receiptId}`;
-      await tx`UPDATE receipt_attempts SET status = ${attemptStatus}, error = ${message}, latency_ms = ${Date.now() - started}, finished_at = now() WHERE id = ${attemptId}`;
+    const saved = await sql.begin(async (tx) => {
+      const updated = await tx`UPDATE receipts SET status = ${status}, error = ${message}, updated_at = now()
+        WHERE id = ${receiptId} AND attempts = ${attempt}
+          AND (status = 'pending' OR (status = 'unknown' AND ${status === "failed"}))`;
+      if (updated.count) await tx`UPDATE receipt_attempts SET status = ${attemptStatus}, error = ${message}, latency_ms = ${Date.now() - started}, finished_at = now() WHERE id = ${attemptId}`;
+      return updated.count;
     });
+    if (!saved) return currentResult(receiptId);
     throw error;
   }
 
-  await sql.begin(async (tx) => {
-    await tx`
+  const saved = await sql.begin(async (tx) => {
+    const updated = await tx`
       UPDATE receipts SET
         status = 'received',
         response = ${tx.json((outcome.response ?? null) as never)},
@@ -178,15 +183,25 @@ export async function paidRequest(req: ReceiptRequest, call: () => Promise<CallO
         cost_basis = ${outcome.cost?.basis ?? null},
         received_at = now(),
         updated_at = now()
-      WHERE id = ${receiptId}`;
+      WHERE id = ${receiptId} AND attempts = ${attempt} AND status IN ('pending', 'unknown', 'failed')`;
     await tx`
       UPDATE receipt_attempts SET
         status = 'received', request_id = ${outcome.requestId ?? null}, usage = ${outcome.usage ? tx.json(outcome.usage as never) : null},
         cost = ${outcome.cost?.amount ?? null}, currency = ${outcome.cost?.currency ?? null}, cost_basis = ${outcome.cost?.basis ?? null},
         latency_ms = ${Date.now() - started}, finished_at = now()
-      WHERE id = ${attemptId}`;
+      WHERE id = ${attemptId} AND status <> 'received'`;
+    return updated.count;
   });
+  if (!saved) return currentResult(receiptId);
   return { receiptId, response: outcome.response, reused: false };
+}
+
+/** A released attempt can still finish after its replacement. Only return the authoritative response. */
+async function currentResult(receiptId: number): Promise<ReceiptResult> {
+  const [r] = await sql<Pick<ReceiptRow, "status" | "response">[]>`SELECT status, response FROM receipts WHERE id = ${receiptId}`;
+  if (r?.status === "received" || r?.status === "completed") return { receiptId, response: r.response, reused: true };
+  if (r?.status === "unknown") throw new ReceiptUnknownError(receiptId, `Receipt ${receiptId} has an unknown outcome`);
+  throw new ReceiptBusyError(`Receipt ${receiptId} attempt was superseded`);
 }
 
 async function startAttempt(tx: Db, receiptId: number, attempt: number, req: ReceiptRequest): Promise<number> {
@@ -196,9 +211,19 @@ async function startAttempt(tx: Db, receiptId: number, attempt: number, req: Rec
   return row!.id;
 }
 
-async function markUnknown(tx: Db, receiptId: number, reason: string) {
-  await tx`UPDATE receipts SET status = 'unknown', error = ${reason}, updated_at = now() WHERE id = ${receiptId}`;
-  await tx`UPDATE receipt_attempts SET status = 'unknown', error = ${reason}, finished_at = now() WHERE receipt_id = ${receiptId} AND status = 'pending'`;
+async function markUnknown(db: Db, cutoff: Date, expected?: Pick<ReceiptRow, "id" | "attempts">): Promise<number> {
+  const reason = "placeholder went stale without a recorded result";
+  const [row] = await db<{ n: number }[]>`
+    WITH stale AS (
+      UPDATE receipts SET status = 'unknown', error = ${reason}, updated_at = now()
+      WHERE status = 'pending' AND updated_at < ${cutoff}
+        ${expected ? db`AND id = ${expected.id} AND attempts = ${expected.attempts}` : db``}
+      RETURNING id, attempts
+    ), closed AS (
+      UPDATE receipt_attempts a SET status = 'unknown', error = ${reason}, finished_at = now() FROM stale
+      WHERE a.receipt_id = stale.id AND a.attempt = stale.attempts AND a.status = 'pending'
+    ) SELECT count(*)::int AS n FROM stale`;
+  return row!.n;
 }
 
 /**
@@ -206,9 +231,7 @@ async function markUnknown(tx: Db, receiptId: number, reason: string) {
  * they are released like any other unknown outcome even when nothing retries them.
  */
 export async function markStalePendingReceipts(): Promise<number> {
-  const stale = await sql<{ id: number }[]>`SELECT id FROM receipts WHERE status = 'pending' AND updated_at < ${new Date(Date.now() - PENDING_STALE_MS)}`;
-  for (const r of stale) await sql.begin((tx) => markUnknown(tx, r.id, "placeholder went stale without a recorded result"));
-  return stale.length;
+  return markUnknown(sql, new Date(Date.now() - PENDING_STALE_MS));
 }
 
 export async function completeReceipt(db: Db, receiptId: number): Promise<void> {

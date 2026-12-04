@@ -29,7 +29,10 @@ function filterSql(q: TimelineQuery) {
 }
 
 function binding(q: TimelineQuery): string {
-  return queryBinding({ d: q.domain ?? null, c: q.channel, k: q.category, t: q.tag, p: q.topic ?? null });
+  return queryBinding({
+    d: q.domain ?? null, c: q.channel, k: q.category, t: q.tag, p: q.topic ?? null,
+    ...(q.topicTags?.length ? { tags: [...new Set(q.topicTags)].sort() } : {}),
+  });
 }
 
 /** Representative preference: first-party, full text, higher score, earliest. */
@@ -60,39 +63,69 @@ async function groupPool(q: TimelineQuery, now: Date, storyIds: number[], factId
 
 /**
  * The selected set grouped into cards (fact or standalone item) with their anchor times, newest
- * first. Every timeline page, day count and "new items" probe reads this list; it is kept for five
- * seconds per filter scope (a release becomes visible at most that much later).
+ * first. Anchors and their Beijing-day histogram share one snapshot, for at most five seconds or
+ * until the scope's next scheduled release. Explicit as-of reads neither consume nor seed the cache.
  */
-const groupedCache = new Map<string, { at: number; rows: Array<{ gk: string; anchor: number }> }>();
-const groupedPending = new Map<string, Promise<Array<{ gk: string; anchor: number }>>>();
-async function groupedAnchors(q: TimelineQuery, now: Date): Promise<Array<{ gk: string; anchor: number }>> {
-  const key = binding(q);
-  const cached = q.now ? undefined : groupedCache.get(key);
-  if (cached && Date.now() - cached.at < 5000) return cached.rows;
-  const pending = q.now ? undefined : groupedPending.get(key);
-  if (pending) return pending;
-  const load = queryGroupedAnchors(q, now);
-  if (q.now) return load;
-  groupedPending.set(key, load);
-  try {
-    const rows = await load;
+interface Anchor { gk: string; anchor: number }
+interface Grouped { rows: Anchor[]; dayCounts: Record<string, number> }
+interface CacheEntry { groups: Grouped; expiresAt: number }
+const groupedCache = new Map<string, CacheEntry>();
+const groupedPending = new Map<string, Promise<CacheEntry>>();
+export function clearTimelineCache(): void {
+  groupedCache.clear();
+  groupedPending.clear();
+}
+async function groupedAnchors(q: TimelineQuery, now: Date, key: string, refreshAt: Promise<string | null>): Promise<Grouped> {
+  if (q.now) return queryGroupedAnchors(q, now);
+  const cached = groupedCache.get(key);
+  if (cached && now.getTime() < cached.expiresAt) return cached.groups;
+  const pending = groupedPending.get(key);
+  if (pending) {
+    const entry = await pending;
+    if (now.getTime() < entry.expiresAt) return entry.groups;
+    // A release can fall between the start of two overlapping reads.
+    return groupedAnchors(q, now, key, refreshAt);
+  }
+  const load = Promise.all([queryGroupedAnchors(q, now), refreshAt]).then(([groups, release]) => {
+    const expiresAt = Math.min(now.getTime() + 5000, release ? Date.parse(release) : Infinity);
+    const entry = { groups, expiresAt };
+    groupedCache.delete(key);
     if (groupedCache.size >= 50) groupedCache.delete(groupedCache.keys().next().value!);
-    groupedCache.set(key, { at: Date.now(), rows });
-    return rows;
-  } finally { groupedPending.delete(key); }
+    groupedCache.set(key, entry);
+    return entry;
+  }).finally(() => { groupedPending.delete(key); });
+  groupedPending.set(key, load);
+  return (await load).groups;
 }
 
-async function queryGroupedAnchors(q: TimelineQuery, now: Date) {
-  const rows = (
-    await sql<{ gk: string; anchor_at: Date }[]>`
-      WITH base AS (
-        SELECT p.sort_at, coalesce('s' || p.story_id::text, 'f' || p.fact_id::text, 'a' || p.article_id) AS gk
-        FROM publications p
-        WHERE ${selectedCondition(now)} ${filterSql(q)}
-      )
-      SELECT gk, max(sort_at) AS anchor_at FROM base GROUP BY gk ORDER BY anchor_at DESC, gk COLLATE "C" DESC`
-  ).map((r) => ({ gk: r.gk, anchor: r.anchor_at.getTime() }));
-  return rows;
+async function queryGroupedAnchors(q: TimelineQuery, now: Date): Promise<Grouped> {
+  // The cursor and JS Dates have millisecond precision; use the same tie boundary for the SQL sort.
+  const groups = await sql<GroupRow[]>`
+    WITH base AS (
+      SELECT p.sort_at, coalesce('s' || p.story_id::text, 'f' || p.fact_id::text, 'a' || p.article_id) AS gk
+      FROM publications p
+      WHERE ${selectedCondition(now)} ${filterSql(q)}
+    )
+    SELECT gk, date_trunc('milliseconds', max(sort_at)) AS anchor_at FROM base GROUP BY gk ORDER BY anchor_at DESC, gk COLLATE "C" DESC`;
+  const dayCounts: Record<string, number> = {};
+  const rows = groups.map(({ gk, anchor_at }) => {
+    const day = beijingDate(anchor_at);
+    dayCounts[day] = (dayCounts[day] ?? 0) + 1;
+    return { gk, anchor: anchor_at.getTime() };
+  });
+  return { rows, dayCounts };
+}
+
+/** Seek in the descending (time, ASCII group key) order, even if the cursor's group has since gone. */
+function firstAfter(rows: Anchor[], after: { a: number; g: string }): number {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const g = rows[mid]!;
+    if (g.anchor < after.a || (g.anchor === after.a && g.gk < after.g)) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
 }
 
 export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineResponse, "hot" | "generatedAt">> {
@@ -106,12 +139,12 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
     after = { a: c.a, g: c.g };
   }
 
-  // Independent of the page: read alongside it.
+  // On cache hits the next-release probe runs alongside hydration, not on its critical path.
   const refreshAtRead = nextRelease(q, now);
   refreshAtRead.catch(() => {});
-  const grouped = await groupedAnchors(q, now);
-  const start = after ? grouped.findIndex((g) => g.anchor < after!.a || (g.anchor === after!.a && g.gk < after!.g)) : 0;
-  const groups: GroupRow[] = (start < 0 ? [] : grouped.slice(start, start + limit + 1)).map((g) => ({ gk: g.gk, anchor_at: new Date(g.anchor) }));
+  const { rows: grouped, dayCounts: histogram } = await groupedAnchors(q, now, bind, refreshAtRead);
+  const start = after ? firstAfter(grouped, after) : 0;
+  const groups: GroupRow[] = grouped.slice(start, start + limit + 1).map((g) => ({ gk: g.gk, anchor_at: new Date(g.anchor) }));
 
   const page = groups.slice(0, limit);
   const hasMore = groups.length > limit;
@@ -187,14 +220,10 @@ export async function loadTimeline(q: TimelineQuery): Promise<Omit<TimelineRespo
     return [{ key, anchorAt, item: toFeedItemSummary(row), group }];
   });
 
-  // Day header counts for the days on this page, over the full grouped set.
-  const days = new Set(page.map((g) => beijingDate(g.anchor_at)));
   const dayCounts: Record<string, number> = {};
-  if (days.size) {
-    for (const g of grouped) {
-      const day = beijingDate(g.anchor);
-      if (days.has(day)) dayCounts[day] = (dayCounts[day] ?? 0) + 1;
-    }
+  for (const g of page) {
+    const day = beijingDate(g.anchor_at);
+    dayCounts[day] = histogram[day]!;
   }
 
   const refreshAt = await refreshAtRead;

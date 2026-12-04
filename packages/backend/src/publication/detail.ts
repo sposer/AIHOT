@@ -5,6 +5,7 @@ import TurndownService from "turndown";
 import { sql } from "../db.ts";
 import { proxyBodyImages } from "../media/imgproxy.ts";
 import { textToHtml } from "../content/sanitize.ts";
+import { collapseWhitespace } from "../lib/text.ts";
 import { ITEM_COLUMNS, ITEM_FROM, selectedCondition, toItemSummary, xView, type ItemRow } from "./items.ts";
 import { itemUrl } from "./links.ts";
 import { hasItemPage } from "./rules.ts";
@@ -41,7 +42,17 @@ async function loadRow(id: string): Promise<DetailRow | null> {
     SELECT ${ITEM_COLUMNS}, a.body_html, a.body_text, a.body_status, tr.body_html AS tr_html, tr.complete AS tr_complete
     ${ITEM_FROM}
     WHERE p.article_id = ${id}`;
-  return row ?? null;
+  if (!row) return null;
+  if (row.channel === "x" && (row.body_mode !== "full" || row.visibility !== "public")) {
+    // A short post can also be its own title or verbatim summary. Keep independent editorial copy,
+    // but don't reintroduce the body through metadata after removing it from the X projection.
+    const verbatim = new Set([row.x_post?.text, row.x_post?.quoted?.text, row.body_text, row.zh_text, row.quoted_zh]
+      .filter((s): s is string => typeof s === "string" && !!s.trim()).map(collapseWhitespace));
+    const allowed = (s: string | null) => s && verbatim.has(collapseWhitespace(s)) ? null : s;
+    return { ...row, title: allowed(row.title) ?? row.source_name, original_title: allowed(row.original_title), summary: allowed(row.summary),
+      x_post: null, zh_text: null, quoted_zh: null, body_text: null, body_html: null, tr_html: null };
+  }
+  return row;
 }
 
 /**
@@ -53,7 +64,7 @@ export async function loadItemDetail(id: string, now = new Date()): Promise<Deta
   if (!row || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return { kind: "not_found" };
 
   const summary = toItemSummary(row);
-  if (row.channel === "x") summary.x = xView(row, false, true);
+  if (row.body_mode === "full" && row.visibility === "public" && row.channel === "x") summary.x = xView(row, false, true);
   if (row.visibility === "summary-only") {
     const detail: ItemDetail = {
       ...summary,
@@ -81,7 +92,7 @@ export async function loadItemDetail(id: string, now = new Date()): Promise<Deta
 
   let body: ItemDetail["body"] = null;
   let outline: OutlineEntry[] = [];
-  if (row.channel === "x") {
+  if (row.body_mode === "full" && row.channel === "x") {
     const text = String(row.x_post?.text ?? row.body_text ?? "");
     body = {
       zh: summary.x?.translation ? textToHtml(summary.x.translation) : null,
@@ -154,7 +165,7 @@ export function markdownAvailable(row: {
   visibility: string; source_mode: string; summary: string | null; body_mode: string; body_html?: string | null; channel: string; x_post: Record<string, any> | null;
 }): boolean {
   if (row.visibility !== "public" || !hasItemPage({ visibility: row.visibility, sourceMode: row.source_mode })) return false;
-  return !!row.summary || (row.channel === "x" && !!row.x_post?.text) || (row.body_mode === "full" && !!row.body_html);
+  return !!row.summary || (row.body_mode === "full" && (!!row.body_html || (row.channel === "x" && !!row.x_post?.text)));
 }
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
@@ -171,7 +182,7 @@ export async function exportMarkdown(id: string): Promise<{ filename: string; bo
   lines.push(`- 原文：${row.url}`, "");
   if (row.summary) lines.push("## 摘要", "", row.summary, "");
   if (row.selected && row.reason) lines.push("## 推荐理由", "", row.reason, "");
-  if (row.channel === "x" && row.x_post?.text) {
+  if (row.body_mode === "full" && row.channel === "x" && row.x_post?.text) {
     lines.push("## 正文", "", String(row.x_post.text), "");
     if (row.zh_text) lines.push("## 中文译文", "", row.zh_text, "");
     const q = row.x_post.quoted as { handle?: string; text?: string; url?: string } | null | undefined;

@@ -29,17 +29,22 @@ function prune(node: unknown, gone: Set<string>): unknown {
   return node;
 }
 const gone = new Set(articleIds);
-let reports = 0;
-for (const r of await sql<{ kind: string; key: string; content: unknown }[]>`SELECT kind, key, content FROM reports`) {
-  const text = JSON.stringify(r.content);
-  if (![...gone].some((id) => text.includes(id))) continue;
-  await sql`UPDATE reports SET content = ${sql.json(prune(r.content, gone) as never)} WHERE kind = ${r.kind} AND key = ${r.key}`;
-  reports += 1;
-}
-
-await sql.begin(async (tx) => {
+const reports = await sql.begin(async (tx) => {
+  // Match citation fields, not arbitrary mentions of an id. Lock the current content before pruning:
+  // the composer may have revised this particular report while the source was being withdrawn.
+  const affected = gone.size ? await tx<{ id: number; content: unknown }[]>`
+    SELECT id, content FROM reports
+    WHERE jsonb_path_exists(content, '$.**.itemId ? (@ == $ids[*])', ${tx.json({ ids: articleIds })})
+    ORDER BY id FOR UPDATE` : [];
+  for (const r of affected) {
+    await tx`INSERT INTO report_revisions (report_id, revision, content, generated_at, reason)
+             SELECT id, revision, content, generated_at, ${reason} FROM reports WHERE id = ${r.id}`;
+    await tx`UPDATE reports SET content = ${tx.json(prune(r.content, gone) as never)}, revision = revision + 1,
+               updated_at = now() WHERE id = ${r.id}`;
+  }
   await tx`DELETE FROM articles WHERE source_id IN ${tx(ids)}`;
   await tx`DELETE FROM sources WHERE id IN ${tx(ids)}`;
+  return affected.length;
 });
 for (const s of sources) await audit(ACTOR, "source.delete", `source:${s.id}`, reason, { name: s.name }, null);
 console.log(`deleted ${sources.length} sources and ${articleIds.length} articles; withdrew ${selected.length} selected first; ${reports} report(s) no longer cite them`);

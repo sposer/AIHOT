@@ -9,6 +9,8 @@ import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
 import { collectSource } from "@aihot/backend/sources/collect";
 import { checkMpAccount } from "@aihot/backend/sources/mp";
+import { ingestItems, IngestError } from "@aihot/backend/ingest/items";
+import { upsertMaterial } from "@aihot/backend/content/materials";
 
 const T = tag();
 const X_SOURCE = `test-x-${T}`;
@@ -70,6 +72,44 @@ after(async () => {
   await dajiala.close();
   await stopBoss();
   await closeDb();
+});
+
+test("external reports cannot update health or material for a managed source", async () => {
+  const item = { title: "Report", url: `https://example.org/ingest-${T}` };
+  for (const kind of ["rss", "web_list", "json_list", "x_search", "mp_account"]) {
+    const id = `managed-${kind}-${T}`;
+    await sql`INSERT INTO sources (id,name,kind,enabled) VALUES (${id},'Managed fixture',${kind},false)`;
+    await assert.rejects(ingestItems({ sourceId: id, items: [item] }), (e) => e instanceof IngestError && e.status === 409);
+    const [row] = await sql`SELECT last_fetch_at, last_ok_at, (SELECT count(*)::int FROM articles WHERE source_id = ${id}) AS articles FROM sources WHERE id = ${id}`;
+    assert.deepEqual({ ...row }, { last_fetch_at: null, last_ok_at: null, articles: 0 });
+  }
+  const report = { sourceId: `external-${T}`, items: [item] };
+  assert.equal((await ingestItems(report)).created, 1);
+  assert.equal((await ingestItems(report)).created, 0);
+});
+
+test("a feed's stable entry ID survives a URL change without overriding global URL ownership or a headline", async () => {
+  const id = `feed-${T}`, other = `other-feed-${T}`;
+  await sql`INSERT INTO sources (id,name,kind,enabled) VALUES (${id},'Feed','rss',false), (${other},'Other feed','rss',false)`;
+  const base = `https://example.org/identity-${T}`;
+  for (const field of ["guid", "id"]) {
+    const localId = `opaque-${field}`;
+    const material = { sourceId: id, title: "Headline", url: `${base}/${field}`, raw: { [field]: localId }, via: "fetch" as const };
+    const existing = await upsertMaterial(material); // also recognizes raw IDs stored before this reader
+    const moved = { ...material, feedEntryId: localId, url: `${base}/${field}-moved` };
+    const changed = await upsertMaterial({ ...moved, title: moved.url, excerpt: "updated summary" });
+    assert.deepEqual([changed.articleId, changed.revised], [existing.articleId, true]);
+    const [row] = await sql`SELECT title, excerpt FROM articles WHERE id = ${existing.articleId}`;
+    assert.deepEqual({ ...row }, { title: "Headline", excerpt: "updated summary" });
+    const distinct = await upsertMaterial({ ...moved, sourceId: other, url: `${base}/other-${field}` });
+    assert.notEqual(distinct.articleId, existing.articleId);
+    const canonical = await upsertMaterial({ ...moved, url: `${base}/other-${field}?utm_medium=rss` });
+    assert.equal(canonical.articleId, distinct.articleId, "a canonical URL match wins over a local ID match");
+  }
+  const simultaneous = await Promise.all(["first", "second"].map(path => upsertMaterial({
+    sourceId: id, title: "Concurrent entry", url: `${base}/${path}`, feedEntryId: "shared-guid", raw: { guid: "shared-guid" }, via: "fetch",
+  })));
+  assert.equal(new Set(simultaneous.map(r => r.articleId)).size, 1);
 });
 
 function assertMpHttpObservation(detail: Record<string, unknown>, statuses: string[]) {

@@ -8,6 +8,7 @@ import { one, sql, type Tx } from "../db.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { collapseWhitespace } from "../lib/text.ts";
 import { itemUrl } from "./links.ts";
+import { clearTimelineCache } from "./timeline.ts";
 import { enqueue, QUEUES, shutdownSignal } from "../jobs/queue.ts";
 import {
   bodyModeOf, channelOf, displayTags, isIndexable, isPoolEligible, isSelectable, mayRedistribute, type SourceFacts,
@@ -146,7 +147,9 @@ async function appendLedger(tx: Tx, articleId: string, op: "upsert" | "remove", 
 }
 
 export async function publishArticle(articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {
-  return sql.begin((tx) => publishArticleTx(tx, articleId, options));
+  const result = await sql.begin((tx) => publishArticleTx(tx, articleId, options));
+  if (result) clearTimelineCache();
+  return result;
 }
 
 export async function publishArticleTx(tx: Tx, articleId: string, options: PublishOptions = {}): Promise<PublishResult | null> {

@@ -10,6 +10,8 @@ import { after, before, test } from "node:test";
 import { config } from "@aihot/backend/config";
 import { closeDb, sql } from "@aihot/backend/db";
 import { stopBoss } from "@aihot/backend/jobs/queue";
+import { InvalidCursorError } from "@aihot/backend/lib/cursor";
+import { loadTimeline } from "@aihot/backend/publication/timeline";
 import { collectSource } from "@aihot/backend/sources/collect";
 
 const T = tag();
@@ -101,6 +103,58 @@ test("a feed that garbles different characters on every load keeps one version",
   for (let run = 0; run < 3; run++) assert.equal((await collectSource(GARBLED_SOURCE, { force: true })).status, "ok");
   const rows = await articles(GARBLED_SOURCE);
   assert.deepEqual(rows.map((r) => [r.title, r.revision]), [[title, 1]]);
+});
+
+test("paged timelines reuse the scope's day histogram until expiry or its next release", async (t) => {
+  const midnight = Date.parse("2026-10-02T00:00:00+08:00");
+  const clock = midnight + DAY;
+  t.mock.timers.enable({ apis: ["Date"], now: clock });
+  const query = { domain: "medical" as const, channel: "all" as const, category: null, tag: T, topic: "study", topicTags: ["trial"], limit: 1 };
+  const rows = [
+    ["old", midnight - 1, "medical", "trial", clock], ["a", midnight, "medical", "trial", clock],
+    ["b", midnight, "medical", "trial", clock], ["soon", midnight + 1, "medical", "trial", clock + 1000],
+    ["topic", midnight, "medical", "other", clock], ["ai", midnight, "ai", "trial", clock],
+  ] as const;
+  const id = (s: string) => `tl-${T}-${s}`;
+  for (const [suffix, sort, domain, topic, release] of rows) {
+    const key = id(suffix), at = new Date(sort);
+    await sql`INSERT INTO articles (id, source_id, identity_key, url, title, discovered_at, timeline_at)
+      VALUES (${key}, ${DUP_SOURCE}, ${key}, ${`https://example.org/${key}`}, ${key}, ${at}, ${at})`;
+    await sql`INSERT INTO publications (article_id, source_id, title, eligible, selected, visible_after, domains, tags, channel, url, discovered_at, timeline_at, sort_at)
+      VALUES (${key}, ${DUP_SOURCE}, ${key}, true, true, ${new Date(release)}, ${[domain]}, ${[T, topic]}, 'news', ${`https://example.org/${key}`}, ${at}, ${at}, ${at})`;
+  }
+  // PostgreSQL can distinguish these instants; the public cursor cannot. Its key breaks the tie.
+  await sql`UPDATE publications SET sort_at = sort_at + interval '1 microsecond' WHERE article_id = ${id("a")}`;
+  const previousDebug = sql.options.debug;
+  let groupReads = 0;
+  sql.options.debug = (_connection, text) => { if (text.includes("GROUP BY gk")) groupReads++; };
+  try {
+    const first = await loadTimeline(query);
+    assert.deepEqual([first.cards[0]?.item.id, first.dayCounts], [id("b"), { "2026-10-02": 2 }]);
+    assert.equal(first.refreshAt, new Date(clock + 1000).toISOString());
+    // A warm page must not convert the off-page day's historical anchor to a Beijing date again.
+    const iso = t.mock.method(Date.prototype, "toISOString");
+    const second = await loadTimeline({ ...query, cursor: first.nextCursor });
+    assert.deepEqual([second.cards[0]?.item.id, second.dayCounts], [id("a"), first.dayCounts]);
+    assert.ok(!iso.mock.calls.some((call) => (call.this as Date).getTime() === midnight - 1 + 8 * 3600_000));
+    iso.mock.restore();
+    assert.deepEqual((await loadTimeline({ ...query, cursor: second.nextCursor })).dayCounts, { "2026-10-01": 1 });
+    assert.equal(groupReads, 1);
+    assert.deepEqual((await loadTimeline({ ...query, domain: "ai" })).dayCounts, { "2026-10-02": 1 });
+    assert.deepEqual((await loadTimeline({ ...query, topicTags: ["other"] })).dayCounts, { "2026-10-02": 1 });
+    await assert.rejects(loadTimeline({ ...query, topicTags: ["other"], cursor: first.nextCursor }), InvalidCursorError);
+    // Explicit future reads bypass, but don't displace, the live snapshot.
+    assert.deepEqual((await loadTimeline({ ...query, now: new Date(clock + 1000) })).dayCounts, { "2026-10-02": 3 });
+    assert.deepEqual((await loadTimeline(query)).dayCounts, first.dayCounts);
+    t.mock.timers.tick(1000);
+    assert.deepEqual((await loadTimeline(query)).dayCounts, { "2026-10-02": 3 });
+    await sql`DELETE FROM articles WHERE id = ${id("a")}`;
+    t.mock.timers.tick(5000);
+    assert.deepEqual((await loadTimeline(query)).dayCounts, { "2026-10-02": 2 });
+  } finally {
+    sql.options.debug = previousDebug;
+    await sql`DELETE FROM articles WHERE id = ANY(${rows.map(([s]) => id(s))}::text[])`;
+  }
 });
 
 test("a changelog's date headings date its updates and are no articles themselves", async () => {

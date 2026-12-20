@@ -81,6 +81,7 @@ process.env.JINA_API_KEY = "test-key";
 const SOURCES = {
   unsupported: { kind: "rss", config: { feedUrl: `${base}/feed.xml`, adapter: "feed_cards" } },
   denied: { kind: "rss", config: { feedUrl: `${base}/feed.xml`, denyUrlPrefixes: [`https://example.org/rules-${T}/business/`] } },
+  moved: { kind: "rss", config: { feedUrl: `${base}/moved.xml`, detail: { maxFetches: 1, titleSelector: "h1" } } },
   detail: {
     kind: "web_list",
     config: {
@@ -142,8 +143,28 @@ test("feed entries outside the source's URL rules are skipped", async () => {
   assert.deepEqual((await articles(id("denied"))).map((a) => a.url), [`https://example.org/rules-${T}/news/a`]);
 });
 
+test("a moved RSS link with the same guid keeps its detail title without another request", async () => {
+  pages[`/old-${T}`] = () => html("", `<h1>Original headline ${T}</h1>`);
+  for (const path of ["old", "new"]) {
+    pages["/moved.xml"] = () => `<rss version="2.0"><channel><title>t</title><item><title>${LONG}</title>` +
+      `<guid isPermaLink="false">moved-${T}</guid><link>${base}/${path}-${T}</link></item></channel></rss>`;
+    assert.equal((await collectSource(id("moved"), { force: true })).status, "ok");
+  }
+  assert.equal(pageReads.get(`/old-${T}`), 1);
+  assert.equal(pageReads.has(`/new-${T}`), false);
+  assert.deepEqual((await articles(id("moved"))).map(a => a.title), [`Original headline ${T}`]);
+});
+
 test("detail rules fill what the listing lacks, in bounded parallel, and a detail title survives the next listing", async () => {
-  for (let run = 0; run < 2; run++) assert.equal((await collectSource(id("detail"), { force: true })).status, "ok");
+  assert.equal((await collectSource(id("detail"), { force: true })).status, "ok");
+  const original = pages["/list.html"]!;
+  pages["/list.html"] = (url) => original(url).replace(`/p/b-${T}`, `/p/b-${T}?utm_source=feed`);
+  try {
+    assert.equal((await collectSource(id("detail"), { force: true })).status, "ok");
+    assert.equal(pageReads.get(`/p/b-${T}?utm_source=feed`), undefined, "a tracking parameter must not spend the detail budget again");
+  } finally {
+    pages["/list.html"] = original;
+  }
   const [a, b, c] = await articles(id("detail"));
   assert.deepEqual([a!.title, a!.excerpt, a!.published_at?.toISOString(), a!.revision], [`Short clean title ${T}`, "Summary of A", "2026-09-21T08:00:00.000Z", 1],
     "a clean listing title stays; the byline, not the listing date or page metadata, dates it");

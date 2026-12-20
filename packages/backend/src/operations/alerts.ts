@@ -1,20 +1,21 @@
 // Operations alerts. The person reading them is the site owner, not an engineer: each
 // message says what readers see, whether it heals by itself and what, if anything, the owner must do.
 //   now    — readers are affected and it has not healed: sent at once, repeated hourly, recovery reported.
-//   today  — money at risk or only the owner can act: sent at once, repeated at most daily, recovery reported.
+//   today  — owner review needed: sent at once, repeated at most daily, recovery reported.
 //   digest — follow-ups without reader impact: one 09:00 message a day, meant to be handed to the AI.
 // Delivery goes through sendAlert (ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { ENABLED_REPORT_SCOPES, type ReportScope } from "@aihot/contracts/site";
 import { sql } from "../db.ts";
 import { beijingDay, beijingStamp, duration, formatAlert, formatRecovery, sendAlert, type Finding, type Level } from "../notify/feishu.ts";
+import { collectionCondition, scheduledSourceCondition } from "../sources/collect.ts";
 import { backupConfigured } from "./backup.ts";
 
 const REPEAT_MS: Record<Exclude<Level, "digest">, number> = { now: 3600_000, today: 24 * 3600_000 };
 
 const collecting = () => process.env.COLLECT_ENABLED !== "false";
 const modelsOn = () => process.env.MODEL_CALLS_ENABLED !== "false";
-/** How long the site may go without a new article before it counts as stalled (small source lists are quieter). */
+/** How long the site may go without a new article before we check collection health. */
 const QUIET_MS = Number(process.env.ALERT_QUIET_MINUTES || 360) * 60_000;
 
 /** Everything wrong right now, with its level. */
@@ -28,18 +29,28 @@ export async function collectFindings(now = Date.now()): Promise<Finding[]> {
   const settled = !hb?.value.startedAt || now - Date.parse(hb.value.startedAt) > 20 * 60_000;
   if (settled && collecting()) {
     const [last] = await sql<{ at: Date | null }[]>`SELECT max(discovered_at) AS at FROM articles WHERE discovered_at > ${new Date(now - 4 * QUIET_MS)}`;
-    const [anySource] = await sql`SELECT 1 FROM sources WHERE enabled LIMIT 1`;
-    if (anySource && (!last?.at || now - last.at.getTime() > QUIET_MS)) {
-      out.push({
-        key: "content.collect",
-        level: "now",
-        title: "网站停止收录新内容",
-        impact: last?.at ? `最后一篇新文章收录于 ${beijingStamp(last.at)}，之后网站不会出现新内容` : "很久没有收录任何新文章",
-        heals: "没有",
-        action: "转给 AI 立即处理",
-        detail: `articles.discovered_at 超过 ${Math.round(QUIET_MS / 60_000)} 分钟没有新值（ALERT_QUIET_MINUTES）；查 sources.schedule、出网代理与采集失败`,
-        since: last?.at ?? undefined,
-      });
+    if (!last?.at || now - last.at.getTime() > QUIET_MS) {
+      // decision: require a majority of sources with a recent successful latest fetch; not a
+      // majority of runs because one frequently polled source can outweigh many stalled ones.
+      const cutoff = new Date(now - QUIET_MS);
+      const [s] = await sql<{ total: number; recent: number; ok: number; failed: number }[]>`
+        SELECT count(*)::int AS total, count(*) FILTER (WHERE last_ok_at >= ${cutoff})::int AS recent,
+               count(*) FILTER (WHERE last_ok_at >= ${cutoff} AND last_error IS NULL)::int AS ok,
+               count(last_error)::int AS failed
+        FROM sources WHERE enabled AND ${collectionCondition()} AND (kind = 'mp_account' OR ${scheduledSourceCondition()})`;
+      if (s.total) {
+        const quiet = s.ok * 2 > s.total;
+        out.push({
+          key: "content.collect",
+          level: quiet ? "today" : "now",
+          title: quiet ? "多数信源抓取成功，但没有新文章" : s.recent ? "信源抓取不畅，没有新文章" : "没有信源抓取成功，也没有新文章",
+          impact: `最近 ${duration(QUIET_MS)} 没有收录新文章；${s.total} 个信源中 ${s.recent} 个抓取成功过，${s.failed} 个最近一次抓取失败`,
+          heals: quiet ? "如果只是信源没更新，有新文章时会自动收录" : "能否自行恢复还不确定，需要排查",
+          action: quiet ? "查看后台信源状态，核对原站是否有漏收的文章" : "转给 AI 立即处理",
+          detail: `${last?.at ? `最后收录于 ${beijingStamp(last.at)}；` : ""}窗口内最近一次抓取成功 ${s.ok}/${s.total}（ALERT_QUIET_MINUTES）；查 sources.schedule、出网代理与采集记录`,
+          since: last?.at ?? undefined,
+        });
+      }
     }
   }
   if (settled && collecting() && modelsOn()) {
@@ -211,9 +222,10 @@ export async function checkAlerts(now = Date.now()) {
   for (const f of found) {
     const level = f.level as Exclude<Level, "digest">;
     const open = state[f.key]?.level ? state[f.key] : undefined;
-    if (open && now - Date.parse(open.sentAt) <= REPEAT_MS[level]) continue;
+    const repeat = open?.level === level;
+    if (repeat && now - Date.parse(open.sentAt) <= REPEAT_MS[level]) continue;
     const since = open ? new Date(open.since) : (f.since ?? new Date(now));
-    const msg = formatAlert(f, since, now, !!open);
+    const msg = formatAlert(f, since, now, repeat);
     await sendAlert(msg.title, msg.lines);
     state[f.key] = { title: f.title, level, since: since.toISOString(), sentAt: new Date(now).toISOString() };
     sent.push(f.key);

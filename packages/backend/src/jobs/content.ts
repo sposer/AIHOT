@@ -5,7 +5,7 @@
 // refusal or exhausted retries end in "failed", which the admin re-queues in bulk.
 import type { PgBoss } from "pg-boss";
 import { sql, type Db } from "../db.ts";
-import { extractArticleBody, pageFetchable } from "../content/extract.ts";
+import { extractArticleBody, pageFetchable, UnthrottledPageError } from "../content/extract.ts";
 import { analyzeArticle, AnalysisInterruptedError } from "../editorial/analyze.ts";
 import { isHistorical } from "../content/materials.ts";
 import { publishArticleTx } from "../publication/publish.ts";
@@ -200,9 +200,12 @@ export async function registerExtractionJobs(boss: PgBoss) {
     } catch (error) {
       const message = String(error instanceof Error ? error.message : error).slice(0, 500);
       const revGuard = revision === undefined ? sql`` : sql`AND revision = ${revision}`;
+      // decision: wait one sweep interval for a direct transient response; not for a nested
+      // error because the outer failure may represent a paid fallback with its own backoff.
+      const minutes = error instanceof UnthrottledPageError && !shutdownSignal.signal.aborted ? 5 : 10;
       const [a] = await sql<{ processing_attempts: number }[]>`
         UPDATE articles SET processing_attempts = processing_attempts + 1, processing_error = ${`extract: ${message}`},
-          processing_queued_at = NULL, processing_retry_at = now() + interval '10 minutes'
+          processing_queued_at = NULL, processing_retry_at = greatest(processing_retry_at, now() + make_interval(mins => ${minutes}))
         WHERE id = ${articleId} AND body_status = 'pending' ${revGuard} RETURNING processing_attempts`;
       if (!a) return { state: "stale" };
       if (a.processing_attempts < MAX_EXTRACT_FAILURES) return { state: "retrying" };

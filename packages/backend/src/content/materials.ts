@@ -131,22 +131,7 @@ export async function upsertMaterial(m: MaterialInput, db: Db = sql): Promise<Ma
   return "begin" in db ? (db as typeof sql).begin(run) : run(db);
 }
 
-async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
-  let identityKey = identityKeyFor(m);
-  if (m.feedEntryId) {
-    // The schema makes the URL unique, but not the feed's local ID. Serialize simultaneous first
-    // sightings of the same entry under different URLs before resolving either identity.
-    await db`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["feed-entry", m.sourceId, m.feedEntryId])}, 0))`;
-    const [match] = await db<{ key: string | null }[]>`SELECT coalesce(
-      (SELECT identity_key FROM articles WHERE identity_key = ${identityKey}),
-      (SELECT identity_key FROM articles WHERE source_id = ${m.sourceId} AND coalesce(raw->>'guid', raw->>'id') = ${m.feedEntryId}
-       ORDER BY discovered_at, id LIMIT 1)
-    ) AS key`;
-    identityKey = match!.key ?? identityKey;
-  }
-  const discoveredAt = m.discoveredAt ?? new Date();
-  let title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
-
+async function insertNew(db: Db, m: MaterialInput, identityKey: string, title: string, discoveredAt: Date): Promise<MaterialResult | null> {
   const t = decideTimeline(m.publishedAt, discoveredAt, m.backfill);
   const newId = m.id ?? newArticleId();
   const hash = contentHash({ title, bodyText: m.bodyText, excerpt: m.excerpt });
@@ -161,54 +146,88 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       ${m.bodyStatus ?? (m.bodyText ? "ok" : "pending")}, ${db.json((m.media ?? []) as never)},
       ${m.xPost ? db.json(m.xPost as never) : null}, ${raw === null ? null : db.json(raw as never)})
     ON CONFLICT (identity_key) DO NOTHING RETURNING id`;
-  if (inserted) {
-    await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
-             VALUES (${newId}, 1, ${hash}, ${title}, ${m.bodyText ?? null})`;
-    await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
-             VALUES (${newId}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
-    return { articleId: newId, created: true, revised: false, backfill: t.backfill };
-  }
+  if (!inserted) return null;
+  await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
+           VALUES (${newId}, 1, ${hash}, ${title}, ${m.bodyText ?? null})`;
+  await recordDiscovery(db, newId, m, discoveredAt);
+  return { articleId: newId, created: true, revised: false, backfill: t.backfill };
+}
 
-  const [existing] = await db<{ id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean; title: string; body_text: string | null; excerpt: string | null; feed_id: string | null }[]>`
-    SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, coalesce(raw->>'guid', raw->>'id') AS feed_id
-    FROM articles WHERE identity_key = ${identityKey} FOR UPDATE`;
-  await db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
-           VALUES (${existing!.id}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
-  const unchanged: MaterialResult = { articleId: existing!.id, created: false, revised: false, backfill: existing!.backfill };
+function recordDiscovery(db: Db, id: string, m: MaterialInput, discoveredAt: Date) {
+  return db`INSERT INTO article_discoveries (article_id, source_id, via, discovered_at)
+            VALUES (${id}, ${m.sourceId}, ${m.via}, ${discoveredAt}) ON CONFLICT DO NOTHING`;
+}
+
+async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
+  const identityKey = identityKeyFor(m);
+  if (m.feedEntryId) {
+    // decision: lock the source-local ID in a separate statement; not in the lookup because a
+    // waiter needs a fresh snapshot to see a concurrent first sighting under a different URL.
+    await db`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["feed-entry", m.sourceId, m.feedEntryId])}, 0))`;
+  }
+  const discoveredAt = m.discoveredAt ?? new Date();
+  let title = collapseWhitespace(m.title).slice(0, 1000) || m.url;
+  const lockArticle = (feedId?: string) => {
+    // Resolve by global URL first. Only a miss needs to search this source's raw feed IDs.
+    const key = feedId ? db`coalesce(
+      (SELECT identity_key FROM articles WHERE identity_key = ${identityKey}),
+      (SELECT identity_key FROM articles WHERE source_id = ${m.sourceId} AND coalesce(raw->>'guid', raw->>'id') = ${feedId}
+       ORDER BY discovered_at, id LIMIT 1)
+    )` : identityKey;
+    return db<{
+      id: string; source_id: string; revision: number; content_hash: string | null; backfill: boolean;
+      title: string; body_text: string | null; excerpt: string | null; feed_id: string | null; discovered: boolean;
+    }[]>`
+      SELECT id, source_id, revision, content_hash, backfill, title, body_text, excerpt, coalesce(raw->>'guid', raw->>'id') AS feed_id,
+             EXISTS (SELECT 1 FROM article_discoveries d WHERE d.article_id = a.id AND d.source_id = ${m.sourceId} AND d.via = ${m.via}) AS discovered
+      FROM articles a WHERE identity_key = ${key} FOR UPDATE`;
+  };
+  // decision: look up first; not insert first because repeat listings would send full articles
+  // just to hit a conflict. Revisit when new non-feed items dominate and the extra read matters.
+  let [existing] = await lockArticle(m.feedEntryId);
+  if (!existing) {
+    const created = await insertNew(db, m, identityKey, title, discoveredAt);
+    if (created) return created;
+    // Another transaction won the URL between lookup and insert. Lock its committed version.
+    [existing] = await lockArticle();
+    if (!existing) throw new Error("Article disappeared after identity conflict");
+  }
+  if (!existing.discovered) await recordDiscovery(db, existing.id, m, discoveredAt);
+  const unchanged: MaterialResult = { articleId: existing.id, created: false, revised: false, backfill: existing.backfill };
   // Another source listing the same material (an aggregator, a translated mirror, a hot signal) is a
   // discovery only: its title and summary are its own rendering, and taking them made the article flip
   // between the two sources' versions on every fetch. Only the article's own source revises it.
-  if (existing!.source_id !== m.sourceId) return unchanged;
+  if (existing.source_id !== m.sourceId) return unchanged;
   // A URL may predate its first feed ID (import or initially missing metadata).
-  if (m.feedEntryId && existing!.feed_id !== m.feedEntryId) {
-    await db`UPDATE articles SET raw = coalesce(nullif(raw, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('guid', ${m.feedEntryId}::text) WHERE id = ${existing!.id}`;
+  if (m.feedEntryId && existing.feed_id !== m.feedEntryId) {
+    await db`UPDATE articles SET raw = coalesce(nullif(raw, 'null'::jsonb), '{}'::jsonb) || jsonb_build_object('guid', ${m.feedEntryId}::text) WHERE id = ${existing.id}`;
   }
   // Title-less feeds may list only a URL. X posts, in contrast, use their literal first line as
   // part of a version (including the original link-only version before X Article extraction).
-  if (!m.xPost && /^https?:\/\/\S+$/i.test(title)) title = existing!.title;
+  if (!m.xPost && /^https?:\/\/\S+$/i.test(title)) title = existing.title;
   // What the row will hold after this report: a listing without body keeps the stored (extracted) body.
-  const bodyText = m.bodyText ?? existing!.body_text;
-  const excerpt = m.excerpt ?? existing!.excerpt;
+  const bodyText = m.bodyText ?? existing.body_text;
+  const excerpt = m.excerpt ?? existing.excerpt;
   const next = contentHash({ title, bodyText, excerpt });
-  if (existing!.content_hash === next) return unchanged;
-  if (existing!.content_hash === null) {
+  if (existing.content_hash === next) return unchanged;
+  if (existing.content_hash === null) {
     // Imported history carries no hash of this form (its collectors normalised differently): the
     // first report here records the baseline instead of a revision, so an import does not send
     // every article a source still lists back to paid analysis. The baseline joins the history, so
     // a later return to it is recognised as a version seen before.
-    await db`UPDATE articles SET content_hash = ${next}, excerpt = coalesce(excerpt, ${m.excerpt ?? null}) WHERE id = ${existing!.id}`;
+    await db`UPDATE articles SET content_hash = ${next}, excerpt = coalesce(excerpt, ${m.excerpt ?? null}) WHERE id = ${existing.id}`;
     await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
-             VALUES (${existing!.id}, ${existing!.revision}, ${next}, ${title}, ${bodyText}) ON CONFLICT DO NOTHING`;
+             VALUES (${existing.id}, ${existing.revision}, ${next}, ${title}, ${bodyText}) ON CONFLICT DO NOTHING`;
     return unchanged;
   }
   // A version this article already had is no new material (listings that alternate between two
   // renderings, pages that rotate promotions): the current revision was analysed and published once
   // already. Any earlier version counts, however long ago: a rotation with many variants would
   // otherwise start over, and a real edit reverted later is rare and loses nothing.
-  const [seen] = await db`SELECT 1 FROM article_revisions WHERE article_id = ${existing!.id} AND content_hash = ${next} LIMIT 1`;
+  const [seen] = await db`SELECT 1 FROM article_revisions WHERE article_id = ${existing.id} AND content_hash = ${next} LIMIT 1`;
   if (seen) return unchanged;
   // Nor is the stored version with other characters lost in transit, or with them restored.
-  if (sameBarringLoss(existing!.title, title) && sameBarringLoss(existing!.body_text, bodyText) && sameBarringLoss(existing!.excerpt, excerpt)) return unchanged;
+  if (sameBarringLoss(existing.title, title) && sameBarringLoss(existing.body_text, bodyText) && sameBarringLoss(existing.excerpt, excerpt)) return unchanged;
 
   const [row] = await db<{ revision: number }[]>`
     UPDATE articles SET
@@ -219,9 +238,9 @@ async function upsertIn(db: Db, m: MaterialInput): Promise<MaterialResult> {
       media = CASE WHEN ${m.media ? db.json(m.media as never) : null}::jsonb IS NULL THEN media ELSE ${m.media ? db.json(m.media as never) : null}::jsonb END,
       x_post = coalesce(${m.xPost ? db.json(m.xPost as never) : null}, x_post),
       revision = revision + 1, content_hash = ${next}, processing_state = 'new', updated_at = now()
-    WHERE id = ${existing!.id}
+    WHERE id = ${existing.id}
     RETURNING revision`;
   await db`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)
-           VALUES (${existing!.id}, ${row!.revision}, ${next}, ${title}, ${bodyText})`;
-  return { articleId: existing!.id, created: false, revised: true, backfill: existing!.backfill };
+           VALUES (${existing.id}, ${row!.revision}, ${next}, ${title}, ${bodyText})`;
+  return { articleId: existing.id, created: false, revised: true, backfill: existing.backfill };
 }

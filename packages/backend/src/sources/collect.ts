@@ -99,11 +99,24 @@ async function loadSource(id: string): Promise<(SourceRow & { coverageEnabled: b
   return s ?? null;
 }
 
-/** Titles of the articles already stored under these URLs. */
-async function storedTitles(urls: string[]): Promise<Map<string, string>> {
-  if (urls.length === 0) return new Map();
-  const rows = await sql<{ url: string; title: string }[]>`SELECT url, title FROM articles WHERE url IN ${sql(urls)}`;
-  return new Map(rows.map((r) => [r.url, r.title]));
+/** Match the write path: global identity first, source-local feed ID only on a miss. */
+async function storedTitles(candidates: Candidate[], sourceId: string): Promise<Map<Candidate, string>> {
+  const known = new Map<Candidate, string>();
+  if (!candidates.length) return known;
+  const keys = new Map(candidates.map((c) => [listingKey(c, sourceId), c]));
+  const rows = await sql<{ identity_key: string; title: string }[]>`
+    SELECT identity_key, title FROM articles WHERE identity_key IN ${sql([...keys.keys()])}`;
+  for (const row of rows) known.set(keys.get(row.identity_key)!, row.title);
+  const missing = candidates.filter((c) => c.feedEntryId && !known.has(c));
+  if (missing.length) {
+    const matches = await sql<{ feed_id: string; title: string }[]>`
+      SELECT DISTINCT ON (feed_id) coalesce(raw->>'guid', raw->>'id') AS feed_id, title FROM articles
+      WHERE source_id = ${sourceId} AND coalesce(raw->>'guid', raw->>'id') IN ${sql(missing.map((c) => c.feedEntryId!))}
+      ORDER BY feed_id, discovered_at, id`;
+    const byFeed = new Map(matches.map((r) => [r.feed_id, r.title]));
+    for (const c of missing) if (byFeed.has(c.feedEntryId!)) known.set(c, byFeed.get(c.feedEntryId!)!);
+  }
+  return known;
 }
 
 const DAY_MS = 86_400_000;
@@ -227,27 +240,29 @@ async function collectLoadedSource(sourceId: string, source: SourceRow, runId: n
 
     // Detail pages only for material we have not seen (bounded per run), and only for what the listing lacks.
     const d = source.config.detail;
-    const known = await storedTitles(candidates.map((c) => c.url));
-    const detailBudget = Math.max(0, Number(d?.maxFetches ?? 0) || 0);
     const detailTasks: Array<{ candidate: Candidate; need: DetailNeed }> = [];
-    for (const candidate of candidates) {
-      // Listing dates the source marks unreliable are dropped; the detail page's rule decides.
-      if (d?.publishedAtAuthoritative === true) candidate.publishedAt = null;
-      const stored = known.get(candidate.url);
-      if (stored !== undefined) {
-        // The title came from the detail page: the listing's own rendering must not revise it back.
-        if (d?.titleSelector || d?.titleRegex) candidate.title = stored;
-        continue;
+    if (d) {
+      const known = await storedTitles(candidates, sourceId);
+      const detailBudget = Math.max(0, Number(d.maxFetches ?? 0) || 0);
+      for (const candidate of candidates) {
+        // Listing dates the source marks unreliable are dropped; the detail page's rule decides.
+        if (d.publishedAtAuthoritative === true) candidate.publishedAt = null;
+        const stored = known.get(candidate);
+        if (stored !== undefined) {
+          // The listing's own rendering must not revise a detail title back.
+          if (d.titleSelector || d.titleRegex) candidate.title = stored;
+          continue;
+        }
+        if (detailTasks.length >= detailBudget) continue;
+        const need: DetailNeed = {
+          date: !candidate.publishedAt || d.upgradeDatePrecision === true,
+          title: !!(d.titleSelector || d.titleRegex) && (d.titleAuthoritative === true || needsTitle(candidate.title)),
+          summary: !!d.summarySelector && !candidate.excerpt,
+          body: source.participation_mode === "editorial" && !candidate.bodyText && (!candidate.bodyStatus || candidate.bodyStatus === "pending"),
+        };
+        if (!need.date && !need.title && !need.summary) continue;
+        detailTasks.push({ candidate, need });
       }
-      if (!d || detailTasks.length >= detailBudget) continue;
-      const need: DetailNeed = {
-        date: !candidate.publishedAt || d.upgradeDatePrecision === true,
-        title: !!(d.titleSelector || d.titleRegex) && (d.titleAuthoritative === true || needsTitle(candidate.title)),
-        summary: !!d.summarySelector && !candidate.excerpt,
-        body: source.participation_mode === "editorial" && !candidate.bodyText && (!candidate.bodyStatus || candidate.bodyStatus === "pending"),
-      };
-      if (!need.date && !need.title && !need.summary) continue;
-      detailTasks.push({ candidate, need });
     }
 
     // decision: run only the preselected detail budget through bounded workers; not Promise.all over
@@ -456,15 +471,21 @@ async function scheduleXShards(): Promise<number> {
   return enqueued;
 }
 
+const scheduledKinds = () => (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
+
+/** Regular collectors only. WeChat has its own schedule; external sources push articles. */
+export function scheduledSourceCondition(kinds = scheduledKinds()) {
+  return sql`kind IN ${sql(kinds)} AND kind NOT IN ('mp_account', 'external')
+    ${process.env.COLLECT_SKIP_JINA === "true" ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}`;
+}
+
 /** Every minute: enqueue due sources (enabled, not WeChat/external), oldest due first; X accounts by shard. */
 export async function scheduleDueSources(limit = Number(process.env.FETCH_SCHEDULE_BATCH || 40)): Promise<{ enqueued: number; shards: number }> {
-  const kinds: string[] = (process.env.COLLECT_KINDS || "rss,web_list,json_list,x_search").split(",");
-  // Listings fetched through Jina Reader are paid; development can leave them out.
-  const skipJina = process.env.COLLECT_SKIP_JINA === "true";
+  const kinds = scheduledKinds();
   const rows = await sql<{ id: string }[]>`
     SELECT id FROM sources
-    WHERE enabled AND ${collectionCondition()} AND kind IN ${sql(kinds)} AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
-      ${skipJina ? sql`AND config::text NOT LIKE '%r.jina.ai%'` : sql``}
+    WHERE enabled AND ${collectionCondition()} AND ${scheduledSourceCondition(kinds)}
+      AND (next_fetch_at IS NULL OR next_fetch_at <= now()) AND NOT (${sharded()})
     ORDER BY next_fetch_at NULLS FIRST LIMIT ${limit}`;
   let enqueued = 0;
   for (const r of rows) {
@@ -474,28 +495,38 @@ export async function scheduleDueSources(limit = Number(process.env.FETCH_SCHEDU
   return { enqueued, shards };
 }
 
-/**
- * Daily: adapt each source's interval to its recent output (active 15 min … quiet 120 min).
- * hot_signal sources are allowed to be slower.
- */
+/** Daily: count new material, not repeated list entries or first-import history. */
 export async function adaptIntervals(): Promise<{ updated: number }> {
-  const rows = await sql<Array<Pick<SourceRow, "id" | "participation_mode" | "kind" | "config" | "cursor"> & { paid_listing: boolean; per_day: number }>>`
-    SELECT s.id, s.participation_mode, s.kind, s.config, s.cursor, coalesce(s.config->>'url', '') LIKE 'https://r.jina.ai/%' AS paid_listing,
-      (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) / 7.0 AS per_day
-    FROM sources s WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')`;
-  let updated = 0;
-  for (const r of rows) {
-    const perDay = Number(r.per_day);
-    // Editorial sites and feeds are looked at hourly at least (they cost nothing);
-    // editorial X and listings read through Jina stop at two hours (paid per call, within their budgets);
-    // hot signals may wait longer.
-    const max = r.participation_mode === "hot_signal" ? 180 : r.kind === "x_search" || r.paid_listing ? 120 : 60;
-    // Listings read through Jina are not looked at more than hourly: busy ones would outrun its daily budget.
-    const min = r.paid_listing ? 60 : 15;
-    // X accounts read by shard follow the shard's pace, whatever their own volume.
-    const target = shardHandle(r) ? shardMinutes(r.participation_mode) : perDay <= 0.15 ? max : Math.round(Math.min(max, Math.max(min, (24 * 60) / (perDay * 3))));
-    const res = await sql`UPDATE sources SET interval_minutes = ${target} WHERE id = ${r.id} AND interval_minutes <> ${target}`;
-    updated += res.count;
-  }
-  return { updated };
+  const result = await sql`
+    WITH activity AS (
+      SELECT s.id, s.participation_mode, ${sharded()} AS shard, s.kind = 'x_search' AS paid_search,
+        coalesce(s.config->>'url', '') LIKE 'https://r.jina.ai/%' AS paid_listing,
+        (SELECT count(*) FROM articles a WHERE a.source_id = s.id AND a.discovered_at > now() - interval '7 days' AND NOT a.backfill) AS articles,
+        s.health = 'ok' AND s.created_at <= now() - interval '7 days' AND s.cursor->'listingDone' IS NULL
+          AND runs.successes >= 7 AND runs.latest > now() - interval '1 day' AS observed,
+        runs.cached
+      FROM sources s CROSS JOIN LATERAL (
+        SELECT count(*) AS successes, max(started_at) AS latest, count(*) FILTER (WHERE detail->>'notModified' = 'true') AS cached
+        FROM fetch_runs WHERE source_id = s.id AND started_at > now() - interval '7 days' AND status = 'ok'
+      ) runs
+      WHERE s.enabled AND s.kind IN ('rss', 'web_list', 'json_list', 'x_search')
+    ), policy AS (
+      SELECT *, participation_mode = 'editorial' AND NOT paid_search AND NOT paid_listing AND observed AS adaptive
+      FROM activity
+    ), targets AS (
+      SELECT id, CASE
+        WHEN shard THEN CASE WHEN participation_mode = 'editorial' THEN ${shardMinutes("editorial")}::int ELSE ${shardMinutes("hot_signal")}::int END
+        -- decision: slow proven quiet feeds; not all low counts because outages and partial imports suppress them.
+        -- Revisit when bursts on quiet feeds regularly take over an hour to discover.
+        WHEN adaptive AND articles <= 1 THEN 120
+        -- decision: increase polling only with repeated 304s; not every busy feed because some return megabytes on every request.
+        ELSE least(CASE WHEN participation_mode = 'hot_signal' THEN 180 WHEN paid_search OR paid_listing THEN 120 ELSE 60 END,
+                   greatest(CASE WHEN paid_listing THEN 60 ELSE 15 END,
+                            round(10080.0 / (greatest(articles, 1) * CASE WHEN adaptive AND cached >= 7 THEN 6 ELSE 3 END))::int))
+        END AS minutes
+      FROM policy
+    )
+    UPDATE sources s SET interval_minutes = t.minutes FROM targets t
+    WHERE s.id = t.id AND s.enabled AND s.interval_minutes <> t.minutes`;
+  return { updated: result.count };
 }

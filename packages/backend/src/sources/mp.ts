@@ -7,7 +7,7 @@ import { queueProcessing } from "../jobs/content.ts";
 import { stripTags } from "../lib/text.ts";
 import { sanitizeBody } from "../content/sanitize.ts";
 import { identityKeyForUrl } from "../lib/url.ts";
-import { createFetchTrace, withFetchTrace } from "../lib/http-fetch.ts";
+import { createFetchTrace, summarizeFetchTrace, withFetchTrace } from "../lib/http-fetch.ts";
 import { mpArticle, mpHistory, type MpArticle } from "../providers/dajiala.ts";
 import { collectionCondition, observedRunDetail } from "./collect.ts";
 import { BudgetExceededError, ProviderRejectedError } from "../providers/receipts.ts";
@@ -118,11 +118,20 @@ export async function checkMpAccount(sourceId: string, reason: "schedule" | "man
     return { sourceId, status: "ok" as const, found: posts.length, created, reused: history.reused };
   } catch (error) {
     const message = String(error instanceof Error ? error.message : error).slice(0, 500);
-    const soft = error instanceof BudgetExceededError || (error instanceof ProviderRejectedError && error.retryable);
+    const budget = error instanceof BudgetExceededError;
+    const soft = budget || (error instanceof ProviderRejectedError && error.retryable);
+    const retryAfterSeconds = Math.max(budget ? error.retryAfterSeconds : 0, summarizeFetchTrace(trace)?.retryAfterSeconds ?? 0);
+    // decision: cap only the failure penalty; not the entire wait because paid intervals can exceed six hours.
     await sql`
       UPDATE sources SET last_fetch_at = now(), last_error = ${message},
         fail_count = CASE WHEN ${soft} THEN fail_count ELSE fail_count + 1 END,
-        health = CASE WHEN ${soft} THEN health WHEN fail_count + 1 >= 3 THEN 'failing' ELSE 'degraded' END, updated_at = now()
+        health = CASE WHEN ${soft} THEN health WHEN fail_count + 1 >= 3 THEN 'failing' ELSE 'degraded' END,
+        next_fetch_at = GREATEST(CASE WHEN last_error IS NOT NULL THEN next_fetch_at END, now() + GREATEST(
+          make_interval(mins => interval_minutes),
+          CASE WHEN ${budget} THEN interval '15 minutes'
+            ELSE make_interval(mins => LEAST(interval_minutes * (fail_count + 2), 360)) END,
+          make_interval(secs => ${retryAfterSeconds}::int)
+        )), updated_at = now()
       WHERE id = ${sourceId}`;
     const detail = observedRunDetail({ reason }, trace);
     await sql`UPDATE fetch_runs SET status = 'failed', finished_at = now(), new_count = ${created}, error = ${message}, detail = ${sql.json(detail as never)} WHERE id = ${run!.id}`;
@@ -133,8 +142,12 @@ export async function checkMpAccount(sourceId: string, reason: "schedule" | "man
 
 /** Every enabled account is checked once per its interval (the paid list call is the cost). */
 export async function scheduleMpReconcile(now = new Date()) {
+  // decision: identify outstanding backoff by last_error; not fail_count because soft failures leave it unchanged.
+  // After success next_fetch_at reflects the old interval, which an admin may have shortened.
   const rows = await sql<{ id: string; last: string | null; interval_minutes: number }[]>`
-    SELECT id, cursor->>'lastCheckedAt' AS last, interval_minutes FROM sources WHERE kind = 'mp_account' AND enabled AND ${collectionCondition()}`;
+    SELECT id, cursor->>'lastCheckedAt' AS last, interval_minutes FROM sources
+    WHERE kind = 'mp_account' AND enabled AND ${collectionCondition()}
+      AND (last_error IS NULL OR next_fetch_at IS NULL OR next_fetch_at <= ${now})`;
   let enqueued = 0;
   for (const s of rows) {
     const since = s.last ? now.getTime() - Date.parse(s.last) : Infinity;

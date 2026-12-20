@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import { closeDb, sql } from "@aihot/backend/db";
 import { getBoss, stopBoss } from "@aihot/backend/jobs/queue";
 import { upsertMaterial } from "@aihot/backend/content/materials";
-import { checkAlerts } from "@aihot/backend/operations/alerts";
+import { checkAlerts, collectFindings } from "@aihot/backend/operations/alerts";
 
 const T = tag();
 const SOURCE = `test-alerts-${T}`;
@@ -15,6 +15,7 @@ let saved: { key: string; value: unknown }[] = [];
 const ids: string[] = [];
 
 before(async () => {
+  process.env.FEISHU_INTERNAL_ENABLED = "false";
   await getBoss(); // collectFindings reads the job tables
   saved = await sql`SELECT key, value FROM settings WHERE key IN ('alerts.state', 'heartbeat.worker')`;
   await sql`DELETE FROM settings WHERE key = 'heartbeat.worker'`;
@@ -57,4 +58,62 @@ test("an outage is announced once, repeated hourly, and closed with one recovery
   assert.deepEqual(stuck(r.sent), ["content.process:recovered"]);
   r = await checkAlerts(t0 + 80 * 60_000);
   assert.deepEqual(stuck(r.sent), []);
+});
+
+test("quiet collection escalates on widespread failures or expired successes and closes when new content arrives", async (t) => {
+  const overrides = { COLLECT_ENABLED: "true", MODEL_CALLS_ENABLED: "false", COLLECT_KINDS: "rss", COLLECT_SKIP_JINA: "true" };
+  for (const [key, value] of Object.entries(overrides)) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+  const t0 = Date.now() + 2 * 86400_000;
+  const window = 6 * 3600_000;
+  const second = `${SOURCE}-mp`;
+  const failed = `${SOURCE}-failed`;
+  const excluded = `${SOURCE}-web`;
+  const jina = `${SOURCE}-jina`;
+  const paused = await sql<{ id: string }[]>`UPDATE sources SET enabled = false WHERE enabled AND id <> ${SOURCE} RETURNING id`;
+  t.after(async () => {
+    if (paused.length) await sql`UPDATE sources SET enabled = true WHERE id IN ${sql(paused.map((s) => s.id))}`;
+    await sql`UPDATE articles SET discovered_at = now() - interval '3 hours' WHERE id = ${ids[0]}`;
+    await sql`UPDATE sources SET last_fetch_at = NULL, last_ok_at = NULL WHERE id = ${SOURCE}`;
+    await sql`DELETE FROM sources WHERE id IN ${sql([second, failed, excluded, jina])}`;
+  });
+  await sql`DELETE FROM settings WHERE key = 'alerts.state'`;
+  await sql`INSERT INTO sources (id, name, kind, config, last_fetch_at, last_error) VALUES
+            (${second}, 'Independent MP', 'mp_account', '{}', NULL, NULL),
+            (${failed}, 'Failed', 'rss', '{}', ${new Date(t0)}, 'timeout'),
+            (${excluded}, 'Excluded kind', 'web_list', '{}', NULL, NULL),
+            (${jina}, 'Skipped Jina', 'rss', '{"url":"https://r.jina.ai/https://example.com/"}', NULL, NULL)`;
+  const success = async (at: number) => {
+    await sql`UPDATE sources SET last_fetch_at = ${new Date(at)}, last_ok_at = ${new Date(at)}, last_error = NULL
+              WHERE id IN ${sql([SOURCE, second])}`;
+  };
+  const finding = async (at: number) => (await collectFindings(at)).find((f) => f.key === "content.collect");
+  const sent = async (at: number) => (await checkAlerts(at)).sent.filter((key) => key.startsWith("content.collect"));
+
+  await success(t0);
+  await sql`UPDATE articles SET discovered_at = ${new Date(t0 - window)} WHERE id = ${ids[0]}`;
+  assert.equal(await finding(t0), undefined, "exactly six hours is not overdue");
+  // RSS + MP succeed out of three. Omitting MP or including either excluded source loses the majority.
+  assert.equal((await finding(t0 + 1))?.level, "today", "count independent MP but exclude filtered kinds and Jina");
+  assert.deepEqual(await sent(t0 + 1), ["content.collect"]);
+
+  const later = t0 + 10 * 60_000;
+  await sql`UPDATE sources SET last_fetch_at = ${new Date(later)}, last_error = 'timeout' WHERE id = ${second}`;
+  assert.equal((await finding(later))?.level, "now", "one healthy source cannot mask widespread failures");
+  assert.deepEqual(await sent(later), ["content.collect"], "escalation bypasses the reminder cooldown");
+  await success(later + 1);
+  assert.deepEqual(await sent(later + 1), ["content.collect"], "downgrade is not recovery");
+  assert.deepEqual(await sent(later + window + 1), [], "success at the window boundary still counts");
+  assert.equal((await finding(later + window + 2))?.level, "now", "no recent success");
+  assert.deepEqual(await sent(later + window + 2), ["content.collect"]);
+
+  await sql`UPDATE articles SET discovered_at = ${new Date(later + window + 3)} WHERE id = ${ids[0]}`;
+  assert.deepEqual(await sent(later + window + 3), ["content.collect:recovered"]);
+  assert.deepEqual(await sent(later + window + 4), []);
 });

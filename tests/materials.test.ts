@@ -43,13 +43,21 @@ test("concurrent changes to one article each get a revision", async () => {
   assert.deepEqual(history.map((h) => h.revision), [1, 2, 3, 4, 5, 6, 7]);
 });
 
-test("an unchanged report does not add a revision", async () => {
+test("an unchanged listing keeps first discovery per entrance and can acquire a feed ID without a revision", async () => {
   const url = `https://example.com/same-${tag()}`;
-  const first = await upsertMaterial({ sourceId: SOURCE, url, title: "Same", excerpt: "same", via: "fetch" });
-  const again = await upsertMaterial({ sourceId: SOURCE, url, title: "Same", excerpt: "same", via: "fetch" });
-  assert.equal(again.revised, false);
-  const [article] = await sql<{ revision: number }[]>`SELECT revision FROM articles WHERE id = ${first.articleId}`;
-  assert.equal(article!.revision, 1);
+  const item = { sourceId: SOURCE, url, title: "Same", excerpt: "same", via: "fetch" as const };
+  const discoveredAt = new Date("2026-01-01T00:00:00Z");
+  const later = new Date("2026-01-02T00:00:00Z");
+  const first = await upsertMaterial({ ...item, discoveredAt, backfill: "first-import" });
+  const listed = { ...item, feedEntryId: tag(), discoveredAt: later };
+  const unchanged = { articleId: first.articleId, created: false, revised: false, backfill: true };
+  assert.deepEqual(await upsertMaterial(listed), unchanged);
+  assert.deepEqual(await upsertMaterial({ ...listed, url: `${url}-moved` }), unchanged);
+  assert.deepEqual(await upsertMaterial({ ...item, via: "ingest", discoveredAt: later }), unchanged);
+  assert.equal((await state(first.articleId)).revision, 1);
+  const found = await sql<{ via: string; discovered_at: Date }[]>`
+    SELECT via, discovered_at FROM article_discoveries WHERE article_id = ${first.articleId} ORDER BY via`;
+  assert.deepEqual(found.map(d => [d.via, d.discovered_at]), [["fetch", discoveredAt], ["ingest", later]]);
 });
 
 test("an imported article's first report records a baseline, not a revision", async () => {

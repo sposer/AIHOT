@@ -67,6 +67,9 @@ function markdownToHtml(md: string): string {
     .join("");
 }
 
+/** A transient HTTP response with neither rate limiting nor a server-directed wait. */
+export class UnthrottledPageError extends Error {}
+
 export async function extractFromUrl(url: string, opts: { allowJina: boolean; subject: string }): Promise<ExtractedBody | null> {
   let directError: unknown;
   let transient = true; // no response yet: transport/DNS/timeout is not evidence of an empty page
@@ -79,7 +82,9 @@ export async function extractFromUrl(url: string, opts: { allowJina: boolean; su
       if (got) return got;
       directError = new Error("no readable article");
     } else {
-      directError = new Error(`HTTP ${res.status}${res.status === 200 ? ` (${type || "no content type"})` : ""}`);
+      const message = `HTTP ${res.status}${res.status === 200 ? ` (${type || "no content type"})` : ""}`;
+      directError = transient && res.status !== 429 && !res.headers.has("retry-after")
+        ? new UnthrottledPageError(message) : new Error(message);
     }
   } catch (error) {
     directError = error;
@@ -144,7 +149,8 @@ export async function extractArticleBody(articleId: string, opts: { allowJina?: 
     bodyText = page?.text ?? null;
   }
   if (!bodyText) {
-    const updated = await sql`UPDATE articles SET body_status = 'unconfirmed', updated_at = now()
+    const updated = await sql`UPDATE articles SET body_status = 'unconfirmed', updated_at = now(),
+        processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
       WHERE id = ${articleId} AND revision = ${a.revision} AND body_status = 'pending'`;
     return updated.count ? "unconfirmed" : "stale";
   }
@@ -154,7 +160,8 @@ export async function extractArticleBody(articleId: string, opts: { allowJina?: 
       UPDATE articles SET title = ${title}, body_html = coalesce(${page?.html ?? null}, body_html), body_text = ${bodyText}, body_status = 'ok',
         x_article = coalesce(${xArticle ? tx.json(xArticle) : null}::jsonb, x_article),
         media = CASE WHEN jsonb_array_length(media) = 0 THEN ${tx.json(page?.images ?? [])}::jsonb ELSE media END,
-        revision = revision + 1, content_hash = ${hash}, processing_state = 'new', updated_at = now()
+        revision = revision + 1, content_hash = ${hash}, processing_state = 'new', updated_at = now(),
+        processing_attempts = 0, processing_retry_at = NULL, processing_error = NULL
       WHERE id = ${articleId} AND revision = ${a.revision} AND body_status = 'pending' RETURNING revision`;
     if (!r) return "stale" as const;
     await tx`INSERT INTO article_revisions (article_id, revision, content_hash, title, body_text)

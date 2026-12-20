@@ -604,8 +604,8 @@
       "domains": ["ai"],
       "config": {
         "url": "https://www.anthropic.com/news",
-        "itemSelector": "a[class*=PublicationList][class*=listItem], a[class*=FeaturedGrid]",
-        "titleSelector": "span[class*=title], h2, h4",
+        "itemSelector": "main a[href^=\"/news/\"]:has(h2,h3,h4)",
+        "titleSelector": "h2, h3, h4",
         "sortByPublishedAt": true,
         "fetchPublicContent": true,
         "detail": { "maxFetches": 20, "publishedAtUtcOffset": "+00:00" },

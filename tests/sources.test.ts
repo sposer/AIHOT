@@ -14,6 +14,7 @@ import { fetchRss } from "@aihot/backend/sources/rss";
 import { fetchJsonList } from "@aihot/backend/sources/json-list";
 import { noiseFiltered } from "@aihot/backend/sources/collect";
 import { unsupportedConfig } from "@aihot/backend/sources/config-keys";
+import industry from "../industry/sources.json" with { type: "json" };
 
 const source = (config: Record<string, unknown>) => ({ id: "test-list", config }) as never;
 const ABSTRACT = "A multicentre clinical study followed 1,038 participants and reports five-year outcomes across 26 centres. The abstract summarises the findings without the trial methods, detailed results, or limitations. ".repeat(3).trim();
@@ -330,6 +331,25 @@ test("dates in yyyymmdd, JSON-LD and native detail fields honor the source offse
     "2026-09-24T05:00:00.000Z",
     "2026-09-23T16:00:00.000Z",
     "2026-09-24T10:30:00.000Z",
+  ]);
+});
+
+test("Anthropic News yields one headline per article without navigation or summaries", () => {
+  const news = industry.sources.find((entry) => entry.id === "web-anthropic-news");
+  assert.ok(news?.config.url);
+  const html = `<nav><a href="/news/features"><h3>Features</h3></a></nav>
+    <main>
+      <a href="/news/announcements" title="Announcements">Announcements</a>
+      <a href="/research/report"><h3>Research report</h3></a>
+      <a href="/news/update"><h3>Risk update</h3><p>Report summary</p></a>
+      <a href="/news/update"><span><h3>Risk update</h3></span></a>
+      <a href="/news/launch"><span><h3>Product launch</h3></span></a>
+      <a tabindex="-1" href="/news/launch"><h3>Product launch</h3></a>
+    </main>`;
+  const items = fromHtml(html, news.config.url, source(news.config));
+  assert.deepEqual(items.map(({ url, title }) => [url, title]), [
+    ["https://www.anthropic.com/news/update", "Risk update"],
+    ["https://www.anthropic.com/news/launch", "Product launch"],
   ]);
 });
 

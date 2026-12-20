@@ -12,6 +12,7 @@ import { upsertMaterial } from "@aihot/backend/content/materials";
 import { analyzeArticle, runAnalysis, normalizeAnalysis, loadAnalyzeInput, tierThreshold } from "@aihot/backend/editorial/analyze";
 import { processArticle, queueProcessing, registerContentJobs } from "@aihot/backend/jobs/content";
 import { config } from "@aihot/backend/config";
+import { ModelOutputError } from "@aihot/backend/providers/llm";
 import type { PgBoss } from "pg-boss";
 import { QUEUES, stopBoss } from "@aihot/backend/jobs/queue";
 import { compactAnswerFirstSummary, enforceIdentity, parseTranslateOutput, PREFILTER_SYSTEM } from "@aihot/backend/editorial/writing";
@@ -25,7 +26,12 @@ const X_SOURCE = `test-analyze-x-${T}`;
 type Step = "prefilter" | "score" | "understand" | "summarize" | "structure";
 interface Req { step: Step; marker: string; system: string; user: string; body: Record<string, any> }
 const requests: Req[] = [];
-const MARKERS = ["SCOREONLY", "CLEAR", "RESCUE", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文"];
+const domainCases: Record<string, string[]> = {
+  MIXED: ["ai", "compute", "industry", "policy"],
+  CATEGORYONLY: ["industry"],
+  UNREGISTERED: ["ai", "unknown-domain"],
+};
+const MARKERS = [...Object.keys(domainCases), "SCOREONLY", "CLEAR", "RESCUE", "LOW", "OFFTOPIC", "BARE", "VAGUE", "THIN", "SENSITIVE", "推文"];
 const scoreAnswers: Record<string, number[]> = { SCOREONLY: [70, 75], CLEAR: [78, 72], RESCUE: [56, 50], LOW: [45, 40], THIN: [70, 70], SENSITIVE: [80, 80], 推文: [40, 40], BARE: [30, 34], VAGUE: [60, 62] };
 
 const stepOf = (system: string, user: string): Step =>
@@ -49,7 +55,7 @@ const provider = await stub((_hit, req) => {
     if (marker === "SENSITIVE") return new Reply(400, { contentFilter: [{ level: 1, role: "user" }], error: { code: "1301", message: "系统检测到输入或生成内容可能包含不安全或敏感内容" } });
     return answer({ itemType: "model_release", authorRole: "principal", tags: ["模型发布", "开源", "Agent", "不存在的标签"], editorialJudgment: `理由 ${marker}`, titleZh: `理解标题 ${marker}`, summaryZh: `理解摘要 ${marker}。第二句补充一个关键数字。` });
   }
-  if (step === "structure") return answer({ domains: ["ai"], category: "ai-models", tags: ["模型发布", "推理"], subjects: ["anthropic", "unknown-co"], fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null } });
+  if (step === "structure") return answer({ domains: domainCases[marker] ?? ["ai"], category: "ai-models", tags: ["模型发布", "推理"], subjects: ["anthropic", "unknown-co"], fact: { title: `事实 ${marker}`, subject: "某公司", action: "发布", object: "模型", occurredAt: null } });
   return answer(`title_zh: 翻译标题 ${marker}\nsummary_zh: 翻译摘要 ${marker}。第二句补充影响。`);
 });
 for (const env of ["DASHSCOPE_BASE_URL", "ZHIPU_BASE_URL", "DEEPSEEK_BASE_URL"]) process.env[env] = `${provider.url}/v1`;
@@ -109,6 +115,21 @@ test("a selected item: prefilter, two scores, the content understanding and the 
   assert.ok(score.user.includes(`CLEAR model release ${T}`), "the score reads the original title, before any writing");
   assert.deepEqual([score.body.temperature, score.body.reasoning_effort, score.body.max_tokens], [1, "high", 65536]);
 
+});
+
+test("structure ignores misplaced categories only alongside valid domains", async () => {
+  scoreAnswers.MIXED = [78, 72];
+  const id = await article("MIXED");
+  await analyzeArticle(id);
+  const result = await row(id);
+  assert.deepEqual(result.domains, ["ai", "compute", "policy"]);
+  assert.equal(result.category, "ai-models");
+  assert.equal(calls("MIXED").filter((step) => step === "structure").length, 1);
+
+  for (const marker of ["CATEGORYONLY", "UNREGISTERED"]) {
+    scoreAnswers[marker] = [78, 72];
+    await assert.rejects(analyzeArticle(await article(marker)), ModelOutputError);
+  }
 });
 
 test("selection-only evaluation keeps its score judgement without inventing a domain", async () => {

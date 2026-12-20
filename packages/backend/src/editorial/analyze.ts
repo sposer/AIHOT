@@ -9,7 +9,7 @@
 //      topics and the event grouping need; it runs beside the scoring.
 // Material with only a title or a feed summary has its article page fetched before it is judged.
 import { z } from "zod";
-import { CATEGORY_KEYS, DOMAIN_KEYS, isEnabledDomainKey, normalizeDomains, type DomainKey } from "@aihot/contracts/taxonomy";
+import { CATEGORY_KEYS, DOMAIN_KEYS, isCategoryKey, isDomainKey, isEnabledDomainKey, normalizeDomains, type DomainKey } from "@aihot/contracts/taxonomy";
 import { CATEGORIES } from "@aihot/industry/taxonomy";
 import { SELECTION } from "@aihot/industry/selection";
 import { sql } from "../db.ts";
@@ -123,7 +123,11 @@ const FactSchema = z
 // decision: 复用结构化步骤确定领域；not 新增独立分类请求 because 此步骤已读取同一材料并持有内容分类，新增请求会形成第二个判断 owner。
 const StructureSchema = z.object({
   // decision: omit disabled identities from new model annotations; not reject them because stored source context can still name a retired domain.
-  domains: z.array(z.enum(DOMAIN_KEYS)).max(DOMAIN_KEYS.length).transform((values) => normalizeDomains(values).filter(isEnabledDomainKey)),
+  // decision: strip misplaced category keys alongside valid domains; not discard arbitrary unknown keys because they can signal a taxonomy mismatch.
+  domains: z.preprocess((values) => {
+    if (!Array.isArray(values) || !values.some(isEnabledDomainKey)) return values;
+    return values.filter((key) => isDomainKey(key) || !isCategoryKey(key));
+  }, z.array(z.enum(DOMAIN_KEYS)).max(DOMAIN_KEYS.length)).transform((values) => normalizeDomains(values).filter(isEnabledDomainKey)),
   category: z.enum(CATEGORY_KEYS).nullable().catch(null),
   tags: z.array(z.string()).max(12).catch([]),
   subjects: z.array(z.string()).max(6).catch([]),
